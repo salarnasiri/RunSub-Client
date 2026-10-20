@@ -1,7 +1,8 @@
-"""Compose-style env file loading, so an existing `.env.vars` / `.env.secrets` pair works unchanged.
+"""Compose-style env file loading for project-local variable files.
 
-Values are returned to the caller and handed to Docker through the client's environment.
-They are never placed on a command line.
+Load one or more KEY=VALUE files in order (later files win). Values are returned to
+the caller and handed to Docker through the client's environment. They are never
+placed on a command line.
 """
 import os
 import re

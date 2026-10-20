@@ -51,7 +51,7 @@ def _volume(entry, project_id, project_root):
         raise ValueError('Volume type must be volume or bind')
     source = _path(entry.get('src'), 'bind source')
     if source in SOCKETS or source.endswith('docker.sock'):
-        raise ValueError('Mount the Docker socket with docker_socket, not a volume')
+        raise ValueError('Docker socket mounts are not allowed for project services')
     if source.rstrip('/') in STATE_PATHS or source == '/':
         raise ValueError('Refusing to bind a system directory')
     resolved = Path(source).resolve()
@@ -113,7 +113,7 @@ def validate_service(service, project_id, project_root):
     if type(wants_socket) is not bool:
         raise ValueError('Invalid docker_socket flag')
     if wants_socket:
-        raise ValueError('Docker socket needs the deploy profile and allow_docker_socket in the runner config')
+        raise ValueError('Docker socket access is not allowed for project services')
     user = service.get('user','65532:65532')
     if user is not None and (not isinstance(user, str) or not re.fullmatch(r'[0-9]{1,6}(:[0-9]{1,6})?', user)):
         raise ValueError('Invalid user')
@@ -192,8 +192,7 @@ def service_command(service, project_id, project_root, base=None, process_env=No
         args += ['--entrypoint', spec['entrypoint'][0]]
     for mount in spec['volumes']:
         args += ['--mount', mount]
-    if spec['docker_socket']:
-        args += ['--mount', 'type=bind,src=/var/run/docker.sock,dst=/var/run/docker.sock']
+    # docker_socket is always rejected in validate_service; never mount a host socket.
     for port in spec['ports']:
         args += ['--publish', port]
     for name in values:
@@ -205,7 +204,8 @@ def service_command(service, project_id, project_root, base=None, process_env=No
 def validate_services(config):
     project_id = str(uuid.UUID(config['project_id']))
     project_root = config.get('project_root','/project')
-    if config.get('allow_docker_socket'):raise ValueError('Project containers cannot receive a Docker socket')
+    if config.get('allow_docker_socket'):
+        raise ValueError('Docker socket access is not allowed for project services')
     services=config.get('services',[])
     if not isinstance(services,list) or len(services)>100:raise ValueError('Invalid service list')
     for service in services:
