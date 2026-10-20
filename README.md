@@ -14,6 +14,9 @@ agent output, and artifacts stay on the instance.
   its approved operation and a read-only project mount when needed. No network,
   cloud tokens, Docker socket, host write mounts, or sibling project volumes.
 
+For a fully local installation, add `--standalone`; the installer then needs no
+Runsub token or connection and omits the sync container.
+
 The worker and sync processes share a project-local SQLite volume. Only sync receives
 the environment credential, as a file secret. Each project has distinct networks,
 volumes, engine, state, artifact storage, and credentials. Nothing publishes a port.

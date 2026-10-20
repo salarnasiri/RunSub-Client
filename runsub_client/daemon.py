@@ -1,0 +1,124 @@
+"""Independent worker and cloud-sync processes sharing project-local durable state."""
+import argparse
+import fcntl
+import json
+import sys
+import re
+import subprocess
+import time
+import uuid
+from pathlib import Path
+from .executor import Control, execute, telemetry
+from .state import State
+
+
+def work_once(config, state, executor=execute):
+    state.tick()
+    job = state.next_job()
+    if not job:
+        return False
+    steps = json.loads(job['definition'])['steps']
+    totals = {}
+    final = 'passed'
+    for index in range(job['step'], len(steps)):
+        step = steps[index]
+        identity = str(uuid.uuid5(uuid.UUID(job['id']), str(index)))
+        envelope = {'taskId': identity, 'projectId': state.project_id, 'kind': step['kind'],
+                    'operation': 'repository_audit' if step['kind'] == 'maintenance' else 'content_brief',
+                    'leaseToken': '0' * 64, **({'topic': step['topic']} if step['kind'] == 'content' else {})}
+        try:
+            outcome, metrics, error = executor(config, envelope)
+        except Exception:
+            outcome, metrics, error = 'failed', {}, 'configuration'
+        for key, value in metrics.items():
+            if type(value) is int:
+                totals[key] = totals.get(key, 0) + value
+        if outcome == 'failed':
+            state.finish(job['id'], outcome, totals, error)
+            return True
+        if outcome == 'findings':
+            final = 'findings'
+        state.checkpoint(job['id'], index + 1)
+    state.finish(job['id'], final, totals)
+    return True
+
+
+def sync_once(state, control):
+    with state.db() as db:
+        pending = db.execute('SELECT lease FROM cloud_leases ORDER BY job_id LIMIT 1').fetchone()
+    if pending:
+        job = json.loads(pending[0])
+        try:
+            result = state.result(job['taskId'])
+            if result:
+                control.post('complete', telemetry(job, result['outcome'], result['metrics'], result.get('errorCode')))
+                with state.db() as db: db.execute('DELETE FROM cloud_leases WHERE job_id=?', (job['taskId'],))
+            else:
+                control.post('heartbeat', {'taskId': job['taskId'], 'leaseToken': job['leaseToken'], 'stage': 'running', 'metrics': {}})
+        except Exception as error:
+            if getattr(error, 'code', None) != 409:
+                raise
+            resumed = control.post('resume', {'taskId': job['taskId']}).get('job')
+            if resumed:
+                state.accept_cloud(resumed)
+            else:
+                with state.db() as db: db.execute('DELETE FROM cloud_leases WHERE job_id=?', (job['taskId'],))
+        return True
+    job = control.post('claim', {}).get('job')
+    if not job:
+        return False
+    state.accept_cloud(job)
+    return True
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument('--config', required=True)
+    commands = parser.add_subparsers(dest='command', required=True)
+    commands.add_parser('worker')
+    commands.add_parser('sync')
+    create = commands.add_parser('workflow')
+    create.add_argument('id'); create.add_argument('definition')
+    schedule = commands.add_parser('schedule')
+    schedule.add_argument('id'); schedule.add_argument('workflow'); schedule.add_argument('--every', type=int, required=True)
+    pause = commands.add_parser('pause'); pause.add_argument('schedule')
+    enqueue = commands.add_parser('run'); enqueue.add_argument('workflow')
+    commands.add_parser('status')
+    args = parser.parse_args()
+    config = json.loads(Path(args.config).read_text())
+    state = State(config['state_db'], config['project_id'])
+    if args.command == 'workflow':
+        state.configure(args.id, json.loads(sys.stdin.read() if args.definition=='-' else Path(args.definition).read_text())); return
+    if args.command == 'schedule':
+        state.schedule(args.id, args.workflow, args.every); return
+    if args.command == 'pause':
+        with state.db() as db: db.execute('UPDATE schedules SET enabled=0 WHERE id=?', (args.schedule,))
+        return
+    if args.command == 'run':
+        print(state.enqueue(args.workflow)); return
+    if args.command == 'status':
+        with state.db() as db:
+            print(json.dumps([dict(row) for row in db.execute('SELECT id,status,step,created_at FROM jobs ORDER BY created_at DESC LIMIT 100')]))
+        return
+    # Only one worker per project engine/state, including across restarts.
+    with open(config['state_db'] + '.' + args.command + '.lock', 'w') as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        if args.command == 'worker':
+            containers=subprocess.check_output(['docker','ps','--all','--quiet','--filter','label=runsub.project='+state.project_id],text=True).split()
+            if any(not re.fullmatch(r'[a-f0-9]{12,64}',identity) for identity in containers):raise ValueError('Unexpected container identity')
+            if containers:subprocess.run(['docker','rm','--force',*containers],check=True,timeout=30)
+            state.recover()
+            while True:
+                if not work_once(config, state): time.sleep(1)
+        token_file = Path(config['token_file'])
+        control = Control(config['control_url'], token_file.read_text().strip())
+        while True:
+            try:
+                state.apply_plan(control.post('plan', {}))
+                sync_once(state, control)
+            except Exception: pass  # Network failure cannot stop the independent worker.
+            time.sleep(15)
+
+
+if __name__ == '__main__':
+    main()

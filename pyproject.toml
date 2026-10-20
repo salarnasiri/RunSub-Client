@@ -1,0 +1,13 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+[project]
+name = "runsub-client"
+version = "0.2.0"
+requires-python = ">=3.11"
+dependencies = []
+[project.scripts]
+runsub-client = "runsub_client.daemon:main"
+
+[tool.setuptools.packages.find]
+include = ["runsub_client*"]
