@@ -29,6 +29,12 @@ class State:
                     definition TEXT NOT NULL, step INTEGER NOT NULL DEFAULT 0,
                     status TEXT NOT NULL CHECK(status IN('queued','running','passed','findings','failed','interrupted')),
                     outcome TEXT, created_at REAL NOT NULL);
+                CREATE TABLE IF NOT EXISTS cron_schedules(
+                    id TEXT PRIMARY KEY,workflow_id TEXT NOT NULL REFERENCES workflows(id),
+                    expression TEXT NOT NULL,timezone TEXT NOT NULL,missed TEXT NOT NULL CHECK(missed IN('skip','once','all')),
+                    cursor REAL NOT NULL,enabled INTEGER NOT NULL DEFAULT 1,concurrency TEXT NOT NULL CHECK(concurrency IN('forbid','allow')));
+                CREATE TABLE IF NOT EXISTS service_overrides(name TEXT PRIMARY KEY,enabled INTEGER NOT NULL CHECK(enabled IN(0,1)));
+                CREATE TABLE IF NOT EXISTS service_status(name TEXT PRIMARY KEY,status TEXT NOT NULL,health TEXT NOT NULL);
                 CREATE TABLE IF NOT EXISTS cloud_leases(
                     job_id TEXT PRIMARY KEY REFERENCES jobs(id), lease TEXT NOT NULL);
                 CREATE TABLE IF NOT EXISTS control_revision(id INTEGER PRIMARY KEY CHECK(id=1),revision INTEGER NOT NULL);
@@ -71,8 +77,10 @@ class State:
     def apply_plan(self, envelope):
         if not isinstance(envelope, dict) or type(envelope.get('revision')) is not int or envelope['revision'] < 0:
             raise ValueError('Invalid control revision')
+        if envelope.get('projectId', self.project_id) != self.project_id:
+            raise ValueError('Desired state belongs to another project')
         plan = envelope['plan']
-        if not isinstance(plan, dict) or set(plan) != {'workflows', 'schedules'} or len(plan['workflows']) > 20 or len(plan['schedules']) > 20:
+        if not isinstance(plan, dict) or set(plan)-{'workflows','schedules','services'} or not {'workflows','schedules'} <= set(plan) or len(plan['workflows']) > 20 or len(plan['schedules']) > 20:
             raise ValueError('Invalid plan')
         workflows = {}
         for workflow in plan['workflows']:
@@ -87,11 +95,17 @@ class State:
             if not isinstance(identity, str) or not re.fullmatch(r'[a-zA-Z0-9_-]{1,60}', identity) or identity in schedule_ids or schedule['workflowId'] not in workflows or type(interval) is not int or not 60 <= interval <= 31536000 or type(schedule['enabled']) is not bool:
                 raise ValueError('Invalid schedule')
             schedule_ids.add(identity)
+        controls=plan.get('services',[])
+        if not isinstance(controls,list) or len(controls)>100:raise ValueError('Invalid service controls')
+        for service in controls:
+            if set(service)!={'name','enabled'} or not isinstance(service['name'],str) or not re.fullmatch(r'[a-z0-9][a-z0-9_.-]{0,62}',service['name']) or type(service['enabled']) is not bool:raise ValueError('Invalid service control')
         with self.db() as db:
             db.execute('BEGIN IMMEDIATE')
             old = db.execute('SELECT revision FROM control_revision WHERE id=1').fetchone()
             if old and envelope['revision'] <= old[0]:
                 return False
+            for service in controls:
+                db.execute('INSERT INTO service_overrides VALUES(?,?) ON CONFLICT(name) DO UPDATE SET enabled=excluded.enabled',(service['name'],int(service['enabled'])))
             for identity, definition in workflows.items():
                 db.execute('INSERT INTO workflows VALUES(?,?,1) ON CONFLICT(id) DO UPDATE SET definition=excluded.definition,revision=revision+1', ('cloud/' + identity, definition))
             db.execute("UPDATE schedules SET enabled=0 WHERE id LIKE 'cloud/%'")
@@ -115,6 +129,15 @@ class State:
             db.execute('INSERT INTO schedules VALUES(?,?,?,?,1) ON CONFLICT(id) DO UPDATE SET workflow_id=excluded.workflow_id,interval_seconds=excluded.interval_seconds,next_at=excluded.next_at,enabled=1',
                        (schedule_id, workflow_id, interval_seconds, time.time() if now is None else now))
 
+    def cron(self, schedule_id, workflow_id, expression, timezone='UTC', missed='once', concurrency='forbid', now=None):
+        from .cron import Cron
+        Cron(expression,timezone)
+        if missed not in {'skip','once','all'} or concurrency not in {'forbid','allow'}:raise ValueError('Invalid cron policy')
+        now=time.time() if now is None else now
+        with self.db() as db:
+            db.execute('INSERT INTO cron_schedules VALUES(?,?,?,?,?,?,1,?) ON CONFLICT(id) DO UPDATE SET workflow_id=excluded.workflow_id,expression=excluded.expression,timezone=excluded.timezone,missed=excluded.missed,concurrency=excluded.concurrency,enabled=1',
+                       (schedule_id,workflow_id,expression,timezone,missed,int(now//60)*60,concurrency))
+
     def enqueue(self, workflow_id):
         with self.db() as db:
             row = db.execute('SELECT definition FROM workflows WHERE id=?', (workflow_id,)).fetchone()
@@ -128,6 +151,20 @@ class State:
         now = time.time() if now is None else now
         with self.db() as db:
             db.execute('BEGIN IMMEDIATE')
+            from .cron import Cron
+            for schedule in db.execute('SELECT s.*,w.definition FROM cron_schedules s JOIN workflows w ON w.id=s.workflow_id WHERE enabled=1').fetchall():
+                cron=Cron(schedule['expression'],schedule['timezone'])
+                cursor=int(schedule['cursor']//60)*60
+                current=int(now//60)*60
+                # Bound catch-up scanning to 24 hours and 100 queued occurrences per tick.
+                candidates=[minute for minute in range(max(cursor+60,current-86400),current+1,60) if cron.matches(minute)]
+                if schedule['missed']=='skip':candidates=[minute for minute in candidates if minute==current]
+                elif schedule['missed']=='once':candidates=candidates[-1:]
+                for minute in candidates[:100]:
+                    if schedule['concurrency']=='forbid' and db.execute("SELECT 1 FROM jobs WHERE workflow_id=? AND status IN('queued','running')",(schedule['workflow_id'],)).fetchone():break
+                    identity=str(uuid.uuid5(uuid.NAMESPACE_URL,self.project_id+'/cron/'+schedule['id']+'/'+str(minute)))
+                    db.execute("INSERT OR IGNORE INTO jobs(id,workflow_id,definition,status,created_at) VALUES(?,?,?,'queued',?)",(identity,schedule['workflow_id'],schedule['definition'],now))
+                db.execute('UPDATE cron_schedules SET cursor=? WHERE id=?',(current,schedule['id']))
             for schedule in db.execute('SELECT s.*,w.definition FROM schedules s JOIN workflows w ON w.id=s.workflow_id WHERE enabled=1 AND next_at<=?', (now,)).fetchall():
                 # Coalesce missed ticks into one run, avoiding an outage/restart storm.
                 identity = str(uuid.uuid5(uuid.NAMESPACE_URL, self.project_id + '/' + schedule['id'] + '/' + str(schedule['next_at'])))

@@ -21,7 +21,7 @@ class InstallTests(unittest.TestCase):
                 def __enter__(self):return self
                 def __exit__(self,*args):pass
                 def wait(self):return 0
-            with patch.object(sys,'argv',args),patch.object(installer.getpass,'getpass',return_value='22222222-2222-4222-8222-222222222222.'+'b'*64),patch.object(installer.Control,'post',return_value={'projectId':'11111111-1111-4111-8111-111111111111','type':'client'}),patch.object(installer,'run'),patch.object(installer.subprocess,'check_output',return_value='sha256:'+'c'*64),patch.object(installer.subprocess,'Popen',return_value=Archive()):
+            with patch.object(sys,'argv',args),patch.object(installer.getpass,'getpass',return_value='22222222-2222-4222-8222-222222222222.'+'b'*64),patch.object(installer,'preflight'),patch.object(installer.Control,'post',return_value={'projectId':'11111111-1111-4111-8111-111111111111','type':'client'}),patch.object(installer,'run'),patch.object(installer.subprocess,'check_output',return_value='sha256:'+'c'*64),patch.object(installer.subprocess,'Popen',return_value=Archive()):
                 installer.main()
             stack=json.loads((root/'compose.json').read_text())
             self.assertNotIn('secrets',stack['services']['worker'])

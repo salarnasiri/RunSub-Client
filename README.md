@@ -51,8 +51,9 @@ cd RunSub-Client
 The digest placeholders must be replaced with the actual approved 64-character
 SHA-256 values. The script prompts for the environment token without echoing it.
 It does not take credentials on its command line or download and execute a remote
-shell script. It creates a new private installation directory and refuses to overwrite
-an existing one. The agent image is copied into the isolated engine and runs by its
+shell script. It creates a private installation directory. Re-running with the same project ID
+and directory restarts the existing stack without replacing its configuration.
+`--uninstall` stops that project stack and preserves its data volumes. The agent image is copied into the isolated engine and runs by its
 immutable local image ID with `--pull=never`.
 
 ## Website control
@@ -139,3 +140,65 @@ before onboarding; unit tests do not certify rootless Docker host prerequisites.
 References: [Docker rootless tips](https://docs.docker.com/engine/security/rootless/tips/),
 [internal Compose networks](https://docs.docker.com/reference/compose-file/networks/),
 [Compose secrets](https://docs.docker.com/compose/how-tos/use-secrets/).
+
+
+## Long-lived services and local deployment
+
+Use `--services /path/to/services.json` during installation to add the separate local
+service supervisor. Definitions are reviewed locally and contain a `services` array.
+Each service uses an approved image digest, project network (`internal` or `egress`),
+local env-file references, named volumes or explicitly approved project-root binds,
+resource caps, healthchecks and optional `depends_on` service names. `env_files` are
+loaded in order; inline `env` supports `${NAME}`, `${NAME:-default}`, `${NAME:?required}`
+and `$$`. Env values are passed in the Docker client's environment, never argv.
+Provider and repository credentials remain entirely local.
+
+Services default to non-root, read-only roots, CPU/memory/swap/PID caps and dropped
+capabilities. Local declarations may approve specific capabilities or writable roots.
+Project bind mounts may not escape the declared repository root, even through symlinks.
+Use `--writable-project` only when local services require project-root writes. Network
+`egress` also requires `allow_egress: true` in the local definition. The private engine
+then receives its own egress network. Images must already exist or local configuration
+must explicitly enable `allow_image_pull` for digest-checked pulls.
+
+The supervisor creates only project-labelled networks/volumes, adds service DNS aliases,
+starts dependencies before dependants, waits for health, and persists local stops in
+SQLite. Updates gracefully stop a service and restore its last healthy image definition
+when startup fails. Rotation of locally referenced secret files is not rolled back.
+No project workload may mount a Docker socket, including deploy-profile services.
+
+```sh
+docker compose -f /srv/runsub/your-project/compose.json run --rm services service status
+docker compose -f /srv/runsub/your-project/compose.json run --rm services service stop web
+docker compose -f /srv/runsub/your-project/compose.json run --rm services service start web
+docker compose -f /srv/runsub/your-project/compose.json run --rm services service logs web
+docker compose -f /srv/runsub/your-project/compose.json run --rm services service deploy web
+```
+
+Service status reports contain only names and enum status/health. Cloud start/stop
+requests change only local service overrides; the cloud cannot upload commands, images,
+paths or secrets. Desired-state snapshots are authenticated with an environment-bound
+HMAC derived from the scoped credential and applied by monotonically increasing revision.
+A dropped connection never stops services. During worker restart, only labelled one-shot
+job containers are cleaned up; long-lived services are left to their supervisor.
+
+For timezone-aware local schedules:
+
+```sh
+docker compose -f /srv/runsub/your-project/compose.json run --rm worker cron weekly audit '0 5 * * 1' --timezone Europe/London --missed once --concurrency forbid
+```
+
+The approved Python base must include the IANA timezone database for non-UTC zones.
+Cron supports numeric five-field expressions, ranges, lists and steps. Missed ticks can
+skip, coalesce once, or queue catch-up runs; catch-up is bounded to the last 24 hours
+and 100 occurrences per pass. `allow` queues overlapping occurrences; the current
+project worker still executes them sequentially. Replace/cancel concurrency is not
+implemented and is not silently emulated.
+
+This initial release does not yet provide one-time enrollment-token exchange, signed
+bootstrap releases, a generic service/config editor on the website, Compose parity
+import, or automatic multi-architecture image publishing. The installer uses the
+client-approved native architecture images. Existing application schedulers/queues
+remain inside their own containers. A live staging acceptance test is required before
+moving an existing workload; its deployment scripts and application behavior must not
+be changed automatically by this runtime.

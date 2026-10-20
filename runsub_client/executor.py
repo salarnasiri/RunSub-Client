@@ -1,5 +1,7 @@
 """Outbound-only connector. Never serializes repository content or process logs to cloud."""
 import argparse
+import hashlib
+import hmac
 import json
 import os
 import re
@@ -48,7 +50,7 @@ class Control:
         self.opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect())
 
     def post(self, action, payload):
-        if action not in {'claim', 'heartbeat', 'complete', 'resume', 'plan', 'identity'}:
+        if action not in {'claim', 'heartbeat', 'complete', 'resume', 'plan', 'identity', 'services'}:
             raise ValueError('Unsupported action')
         encoded = json.dumps(payload).encode()
         if len(encoded) > 8192:
@@ -59,7 +61,21 @@ class Control:
             content = response.read(16385)
             if len(content) > 16384:
                 raise ValueError('Control response too large')
-            return json.loads(content)
+            envelope = json.loads(content)
+            if action == 'plan':
+                payload = envelope.get('payload')
+                signature = envelope.get('signature')
+                if not isinstance(payload, str) or not isinstance(signature, str):
+                    raise ValueError('Unsigned desired state rejected')
+                key = hashlib.sha256(self.token.encode()).digest()
+                expected = hmac.new(key, payload.encode(), hashlib.sha256).hexdigest()
+                if not hmac.compare_digest(signature, expected):
+                    raise ValueError('Desired-state signature invalid')
+                verified = json.loads(payload)
+                if verified.get('environmentId') != self.token.split('.')[0]:
+                    raise ValueError('Desired state belongs to another environment')
+                return verified
+            return envelope
 
 
 def validate_job(job):
@@ -99,7 +115,7 @@ def docker_command(config, job, name):
             raise ValueError('Invalid local repository mount')
         args += ['--mount', 'type=bind,src=' + root + ',dst=/workspace,readonly']
     if config.get('project_id'):
-        args += ['--label', 'runsub.project=' + config['project_id']]
+        args += ['--label', 'runsub.project=' + config['project_id'], '--label', 'runsub.workload=job']
     args += ['--interactive', config['image']]
     return args
 

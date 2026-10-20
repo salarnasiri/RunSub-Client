@@ -4,6 +4,8 @@ import argparse
 import getpass
 import json
 import os
+import platform
+import shutil
 import re
 import subprocess
 import uuid
@@ -15,16 +17,40 @@ def run(*args, **options):
     return subprocess.run(args, check=True, **options)
 
 
+def preflight(directory):
+    if platform.machine() not in {'x86_64','aarch64','arm64'}:raise ValueError('Supported architectures: amd64 and arm64')
+    if not Path('/sys/fs/cgroup/cgroup.controllers').exists():raise ValueError('cgroup v2 is required for resource controls')
+    available=directory
+    while not available.exists():available=available.parent
+    if shutil.disk_usage(available).free<2*1024**3:raise ValueError('At least 2 GiB free disk is required')
+    version=subprocess.check_output(['docker','version','--format','{{.Server.Version}}'],text=True).strip()
+    if int(version.split('.')[0])<23:raise ValueError('Docker Engine 23+ is required')
+    run('docker','compose','version')
+
+
 def main():
     parser = argparse.ArgumentParser(description='Install one isolated Runsub client project')
     parser.add_argument('--project-id', required=True, type=uuid.UUID)
-    parser.add_argument('--repository', required=True, type=Path)
+    parser.add_argument('--repository', type=Path)
     parser.add_argument('--directory', required=True, type=Path)
-    parser.add_argument('--python-image', required=True)
-    parser.add_argument('--docker-cli-image', required=True)
+    parser.add_argument('--python-image')
+    parser.add_argument('--docker-cli-image')
+    parser.add_argument('--services', type=Path, help='Locally reviewed project service definitions (JSON)')
+    parser.add_argument('--writable-project', action='store_true', help='Approve project-root write mounts for local services')
     parser.add_argument('--standalone', action='store_true', help='Install without cloud credentials or sync container')
-    parser.add_argument('--engine-image', required=True, help='Approved docker:dind-rootless image pinned by digest')
+    parser.add_argument('--engine-image', help='Approved docker:dind-rootless image pinned by digest')
+    parser.add_argument('--uninstall',action='store_true',help='Stop this project stack; keep its data volumes and private configuration')
     args = parser.parse_args()
+    root=args.directory.resolve()
+    if (root/'client.json').exists():
+        existing=json.loads((root/'client.json').read_text())
+        if existing.get('project_id')!=str(args.project_id):parser.error('Installation belongs to another project')
+        if args.uninstall:
+            run('docker','compose','-f',str(root/'compose.json'),'down');return
+        run('docker','compose','-f',str(root/'compose.json'),'up','-d');return
+    if args.uninstall:parser.error('No installation found at that project directory')
+    if not args.repository or not all([args.python_image,args.docker_cli_image,args.engine_image]):parser.error('First installation requires repository and three approved image references')
+    preflight(root)
     for image in [args.python_image, args.docker_cli_image, args.engine_image]:
         if not re.fullmatch(r'[a-zA-Z0-9._:/-]+@sha256:[a-f0-9]{64}', image):
             parser.error('All bootstrap images must be approved sha256-pinned references')
@@ -61,6 +87,24 @@ def main():
     if args.standalone: services.pop('sync')
     compose = {'name': stack, 'services': services, 'volumes': {'state': {}, 'artifacts': {}, 'engine': {}}, 'networks': {'engine': {'internal': True}, 'control': {}}, 'secrets': {'runner_token': {'file': str(root / 'token')}}}
     if args.standalone: compose.pop('secrets')
+    if args.services:
+        from runsub_client.profiles import validate_services
+        definitions=json.loads(args.services.read_text())
+        definitions={**definitions,'project_id':project_id,'project_root':str(repository)}
+        validate_services(definitions)
+        for service in definitions.get('services',[]):
+            for volume in service.get('volumes',[]):
+                if volume.get('type')=='bind':volume['src']='/project/'+str(Path(volume['src']).resolve().relative_to(repository))
+            service['env_files']=['/project/'+str(Path(item).resolve().relative_to(repository)) if Path(item).is_absolute() else item for item in service.get('env_files',[])]
+        (root/'services.json').write_text(json.dumps(definitions,indent=2))
+        config['service_config']='/config/services.json'
+        (root/'client.json').write_text(json.dumps(config,indent=2))
+        services['services']={**common,'command':['services'],'environment':{'DOCKER_HOST':'tcp://engine:2375'},'networks':['engine'],'volumes':common['volumes']+[str(root/'services.json')+':/config/services.json:ro',str(repository)+':/project'+('' if args.writable_project else ':ro')]}
+        if definitions.get('allow_egress'):
+            services['engine']['networks'].append('workload-egress')
+            compose['networks']['workload-egress']={}
+        if args.writable_project:
+            services['engine']['volumes']=[volume.removesuffix(':ro') if volume.startswith(str(repository)+':') else volume for volume in services['engine']['volumes']]
     compose_path = root / 'compose.json'
     compose_path.write_text(json.dumps(compose, indent=2))
     run('docker', 'compose', '-f', str(compose_path), 'up', '-d', 'engine')
