@@ -134,8 +134,10 @@ immediate shutdown is required.
 PYTHONPATH=. python3 -B -m unittest discover -s tests -v
 ```
 
-Tests cover offline scheduling/restarts, project isolation, command allowlisting,
-cloud outage/reconnect deduplication, durable outcomes, and schedule revisions.
+The default suite is offline and mocked: no live Docker-in-Docker is required.
+Coverage includes cron missed-run policies, env-file parsing, digest/loopback/socket
+service constraints, HMAC-signed desired-state plans, installer preflight/idempotency,
+supervisor health/rollback, SQLite edge cases, and the original isolation/scheduling cases.
 A live Docker installation test must also be performed on a client-owned Linux VM
 before onboarding; unit tests do not certify rootless Docker host prerequisites.
 
