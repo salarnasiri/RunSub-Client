@@ -1,0 +1,58 @@
+# EXAMPLE ONLY — not loaded by install.sh or the runtime.
+# Copy to runsub.yaml in your own application repository and edit.
+# See docs/runsub-yaml.md and the product contract (runsub.yaml + runsub.d/).
+#
+# Fictional marketing-site project. Neutral names only — not a private inventory.
+
+version: 1
+
+project:
+  name: Example Website
+  slug: example-website
+  description: >
+    Sample public site with a small background worker and a fetch crawler.
+    Replace this file with a real runsub.yaml in your app repo after git-connect.
+
+agents:
+  # Short inline prompt (≤ ~10 lines) — OK in yaml.
+  - id: repo-audit
+    kind: maintenance
+    prompt: |
+      Scan the repository for obvious Python and JSON syntax issues.
+      List affected paths only; do not modify files or print secrets.
+
+  # Longer prompt lives under runsub.d/ and is referenced here.
+  - id: weekly-content
+    kind: content
+    prompt_file: runsub.d/weekly-content.md
+
+workflows:
+  - id: nightly-audit
+    steps:
+      - agent: repo-audit
+    schedule:
+      cron: "0 3 * * *"
+      timezone: Europe/London
+      missed: once
+
+  - id: monday-brief
+    steps:
+      - agent: weekly-content
+    schedule:
+      cron: "0 9 * * 1"
+      timezone: Europe/London
+      missed: skip
+
+# Service ids for UI / supervision. Images, mounts, and env values stay on the host.
+services:
+  - id: web
+    role: http
+    description: Public website process
+
+  - id: worker
+    role: queue
+    description: Background job runner
+
+  - id: crawler
+    role: ingest
+    description: Periodic fetch worker
