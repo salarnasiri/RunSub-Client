@@ -215,17 +215,20 @@ def main(argv=None):
         control = Control(config['control_url'], token_file.read_text().strip())
         while True:
             try:
-                reconcile_yaml(config, state)
                 state.apply_plan(control.post('plan', {}))
                 sync_once(state, control)
                 with state.db() as db:
                     services = [dict(row) for row in db.execute('SELECT name,status,health FROM service_status ORDER BY name LIMIT 100')]
                 if services:
                     control.post('services', {'services': services})
+            except Exception:
+                pass  # Network failure cannot stop the independent worker.
+            try:
+                # The worker owns yaml reconcile (sync has no /project mount); sync only reports.
                 from .manifest_apply import report_payload
                 control.post('manifest', report_payload(state))
             except Exception:
-                pass  # Network failure cannot stop the independent worker.
+                pass
             time.sleep(15)
 
 

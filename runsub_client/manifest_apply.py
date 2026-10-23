@@ -25,14 +25,28 @@ def repo_workflow_id(local_id: str) -> str:
     return REPO_PREFIX + local_id
 
 
-def source_fingerprint(root: Path) -> str:
-    """Hash of runsub.yaml + runsub.d/*.md for change detection (no network)."""
+def source_fingerprint(root: Path, services_path: Path | None = None) -> str:
+    """Hash of runsub.yaml + runsub.d/*.md + host services.json for change detection (no network).
+
+    Always non-empty and stable for unchanged inputs (including absent or unreadable yaml),
+    so an idle reconcile loop never rewrites SQLite.
+    """
     root = Path(root)
     digest = hashlib.sha256()
+    if services_path is not None and Path(services_path).is_file():
+        digest.update(b'services\0')
+        digest.update(Path(services_path).read_bytes())
+    digest.update(b'\0')
     yaml_path = root / project_config.CONFIG_NAME
-    if not yaml_path.is_file() or yaml_path.is_symlink():
-        return ''
-    digest.update(yaml_path.read_bytes())
+    if not yaml_path.is_file():
+        digest.update(b'absent')
+        return digest.hexdigest()
+    resolved = yaml_path.resolve()
+    if not resolved.is_relative_to(root.resolve()):
+        digest.update(b'escape')
+        return digest.hexdigest()
+    digest.update(b'yaml\0')
+    digest.update(resolved.read_bytes())
     prompt_dir = root / project_config.PROMPT_DIR
     if prompt_dir.is_dir() and not prompt_dir.is_symlink():
         for path in sorted(p for p in prompt_dir.rglob('*.md') if p.is_file() and not p.is_symlink()):
@@ -140,7 +154,9 @@ def apply_repo_manifest(state, config: dict, *, defined_names: set | None = None
                 db.execute(
                     'INSERT INTO schedules VALUES(?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET '
                     'workflow_id=excluded.workflow_id,interval_seconds=excluded.interval_seconds,'
-                    'next_at=excluded.next_at,enabled=excluded.enabled',
+                    'next_at=CASE WHEN schedules.interval_seconds!=excluded.interval_seconds '
+                    'OR schedules.enabled=0 THEN excluded.next_at ELSE schedules.next_at END,'
+                    'enabled=excluded.enabled',
                     (identity, identity, schedule['interval_seconds'], now + schedule['interval_seconds'], enabled),
                 )
             else:
@@ -282,22 +298,22 @@ def report_payload(state) -> dict:
 def reconcile_repo_manifest(state, root, *, services_path: Path | None = None, force: bool = False) -> dict:
     """Load `/project/runsub.yaml` (or host `--repo`) and apply when fingerprint changes."""
     root = Path(root)
-    fingerprint = source_fingerprint(root)
+    try:
+        fingerprint = source_fingerprint(root, services_path)
+    except OSError:
+        return mark_invalid(state, error_code='E_PATH')
     current = read_manifest_status(state)
-    if (
-        not force
-        and current
-        and current.get('source_hash') == fingerprint
-        and current.get('status') == STATUS_APPLIED
-        and fingerprint
-    ):
+    if not force and current and current.get('source_hash') == fingerprint:
         return report_payload(state)
 
     yaml_path = root / project_config.CONFIG_NAME
     if not yaml_path.is_file():
         return mark_absent(state, source_hash=fingerprint)
 
-    defined = service_names_from_file(services_path)
+    try:
+        defined = service_names_from_file(services_path)
+    except (OSError, ValueError):
+        defined = set()
     try:
         config = project_config.load_project_config(root)
     except ProjectConfigError as error:

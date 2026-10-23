@@ -4,7 +4,7 @@ import json
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 from runsub_client import manifest, manifest_apply, project_config
 from runsub_client.daemon import main as daemon_main
@@ -218,6 +218,86 @@ workflows:
             jobs = db.execute('SELECT workflow_id FROM jobs').fetchall()
         self.assertEqual(len(jobs), 1)
         self.assertEqual(jobs[0]['workflow_id'], 'repo/every-minute')
+
+    def test_reapply_keeps_interval_next_at_unless_interval_changes(self):
+        config = project_config.load_project_config(self.root)
+        manifest_apply.apply_repo_manifest(self.state, config, now=0)
+        (self.root / 'runsub.yaml').write_text(YAML.replace('Scan syntax.', 'Scan syntax twice.'), encoding='utf-8')
+        manifest_apply.apply_repo_manifest(self.state, project_config.load_project_config(self.root), now=1000)
+        with self.state.db() as db:
+            self.assertEqual(db.execute("SELECT next_at FROM schedules WHERE id='repo/weekly'").fetchone()[0], 3600)
+        self.state.tick(now=3600)
+        with self.state.db() as db:
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM jobs WHERE workflow_id='repo/weekly'").fetchone()[0], 1)
+        (self.root / 'runsub.yaml').write_text(YAML.replace('3600', '7200'), encoding='utf-8')
+        manifest_apply.apply_repo_manifest(self.state, project_config.load_project_config(self.root), now=4000)
+        with self.state.db() as db:
+            self.assertEqual(db.execute("SELECT next_at FROM schedules WHERE id='repo/weekly'").fetchone()[0], 11200)
+
+    def test_idle_reconcile_does_not_rewrite_state(self):
+        for name, prepare in [
+            ('plain', lambda root: None),
+            ('symlink', lambda root: (
+                (root / 'nested').mkdir(),
+                (root / 'runsub.yaml').rename(root / 'nested' / 'runsub.yaml'),
+                (root / 'runsub.yaml').symlink_to(root / 'nested' / 'runsub.yaml'),
+            )),
+            ('absent', lambda root: (root / 'runsub.yaml').unlink()),
+            ('invalid', lambda root: (root / 'runsub.yaml').write_text('version: 99\n', encoding='utf-8')),
+        ]:
+            with self.subTest(name), tempfile.TemporaryDirectory() as temp:
+                root = Path(temp)
+                (root / 'runsub.yaml').write_text(YAML, encoding='utf-8')
+                prepare(root)
+                state = State(root / 'state.sqlite', P)
+                manifest_apply.reconcile_repo_manifest(state, root)
+                first = manifest_apply.read_manifest_status(state)
+                with state.db() as db:
+                    revisions = db.execute('SELECT id,revision FROM workflows ORDER BY id').fetchall()
+                manifest_apply.reconcile_repo_manifest(state, root)
+                self.assertEqual(manifest_apply.read_manifest_status(state), first)
+                with state.db() as db:
+                    self.assertEqual(db.execute('SELECT id,revision FROM workflows ORDER BY id').fetchall(), revisions)
+
+    def test_services_json_change_triggers_reapply(self):
+        services = self.root / 'services.json'
+        manifest_apply.reconcile_repo_manifest(self.state, self.root, services_path=services)
+        self.assertIn('service web: declared_not_defined', manifest_apply.report_payload(self.state)['warnings'])
+        services.write_text(json.dumps({'services': [{'name': 'web'}, {'name': 'worker'}]}), encoding='utf-8')
+        manifest_apply.reconcile_repo_manifest(self.state, self.root, services_path=services)
+        warnings = manifest_apply.report_payload(self.state)['warnings']
+        self.assertFalse([item for item in warnings if item.startswith('service ')])
+        services.write_text('{not json', encoding='utf-8')
+        report = manifest_apply.reconcile_repo_manifest(self.state, self.root, services_path=services)
+        self.assertEqual(report['status'], 'applied')
+
+    def test_sync_reports_manifest_without_reconciling(self):
+        manifest_apply.reconcile_repo_manifest(self.state, self.root)
+        token = self.root / 'token'
+        token.write_text('t', encoding='utf-8')
+        config = self.root / 'client.json'
+        config.write_text(json.dumps({
+            'project_id': P, 'state_db': str(self.root / 'state.sqlite'),
+            'control_url': 'https://control.invalid', 'token_file': str(token),
+            'project_repositories': {P: str(self.root / 'missing')},
+        }), encoding='utf-8')
+        control = Mock()
+        control.post.side_effect = lambda kind, body: (_ for _ in ()).throw(OSError('offline')) if kind == 'plan' else {}
+
+        class Stop(Exception):
+            pass
+
+        with patch('runsub_client.daemon.Control', return_value=control), \
+                patch('runsub_client.daemon.reconcile_yaml') as reconcile, \
+                patch('runsub_client.daemon.time.sleep', side_effect=Stop):
+            with self.assertRaises(Stop):
+                daemon_main(['--config', str(config), 'sync'])
+        reconcile.assert_not_called()
+        kinds = [call.args[0] for call in control.post.call_args_list]
+        self.assertEqual(kinds, ['plan', 'manifest'])
+        self.assertEqual(control.post.call_args_list[-1].args[1]['status'], 'applied')
+        with self.state.db() as db:
+            self.assertEqual(db.execute("SELECT enabled FROM schedules WHERE id='repo/weekly'").fetchone()[0], 1)
 
     def test_manifest_report_validation_rejects_secrets(self):
         with self.assertRaises(ValueError):
