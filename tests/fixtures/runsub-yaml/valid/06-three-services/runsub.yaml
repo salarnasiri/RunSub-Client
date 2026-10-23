@@ -1,0 +1,9 @@
+version: 1
+services:
+  - id: web
+    role: http
+    description: Site
+  - id: worker
+    role: queue
+  - id: crawler
+    role: ingest

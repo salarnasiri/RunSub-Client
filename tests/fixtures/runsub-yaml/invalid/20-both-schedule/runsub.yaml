@@ -1,0 +1,13 @@
+version: 1
+agents:
+  - id: a
+    kind: maintenance
+    prompt: |
+      x
+workflows:
+  - id: w
+    steps:
+      - agent: a
+    schedule:
+      cron: "0 1 * * *"
+      interval_seconds: 60

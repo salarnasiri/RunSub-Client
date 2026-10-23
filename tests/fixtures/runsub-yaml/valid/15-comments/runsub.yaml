@@ -1,0 +1,6 @@
+# header comment
+version: 1
+project:
+  name: Commented  # trailing
+services:
+  - id: web  # site

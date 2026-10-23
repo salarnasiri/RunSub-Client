@@ -19,8 +19,14 @@ Copy the pattern into **your** app repo as `runsub.yaml` + `runsub.d/`. Use neut
 1. Write `runsub.yaml` / `runsub.d/` and **connect the git repo** in RunSub.
 2. Separately **connect a server/environment** on the RunSub website and install this client.
 
-Client and website both load definition from that yaml once git-connect exists. Schema parse, fixtures, and the full git-connect loader are follow-up work (not implemented in this stub).
+Client and website both load definition from that yaml once git-connect exists.
+
+The client library loads and validates `runsub.yaml` via `runsub_client.project_config`
+(zero-dependency YAML profile). Conformance fixtures live under
+`tests/fixtures/runsub-yaml/` (Python + Node). Applying yaml into local schedules and
+git-connect on the website are later phases.
 
 ## Further reading
 
-Product contract (schema sketch, prompt rules, what stays out of yaml) lives with the RunSub project docs as `runsub-yaml-contract.md`.
+Product contract (frozen v1 schema, prompt rules, caps, error codes) lives with the
+RunSub project docs as `runsub-yaml-contract.md`. Rollout phases: `runsub-yaml-phases.md`.

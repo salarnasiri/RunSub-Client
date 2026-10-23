@@ -1,0 +1,16 @@
+version: 1
+agents:
+  - id: repo-audit
+    kind: maintenance
+    prompt: |
+      Scan syntax.
+  - id: weekly-content
+    kind: content
+    prompt_file: runsub.d/weekly.md
+workflows:
+  - id: nightly
+    steps:
+      - agent: repo-audit
+  - id: monday
+    steps:
+      - agent: weekly-content

@@ -1,0 +1,39 @@
+{
+  "agents": [
+    {
+      "id": "a",
+      "kind": "maintenance",
+      "prompt": "a\n"
+    },
+    {
+      "id": "b",
+      "kind": "content",
+      "prompt": "topic b"
+    }
+  ],
+  "findings": [
+    {
+      "message": "maintenance agent prompt is display-only in v1",
+      "path": "agents.a.prompt",
+      "severity": "warning"
+    }
+  ],
+  "manifestSha": "a4a4ad6a460c35eae7d4e8ee03e3776e18455b741033459a724c31ea32e2bd68",
+  "project": null,
+  "services": [],
+  "version": 1,
+  "workflows": [
+    {
+      "id": "pipe",
+      "schedule": null,
+      "steps": [
+        {
+          "agent": "a"
+        },
+        {
+          "agent": "b"
+        }
+      ]
+    }
+  ]
+}

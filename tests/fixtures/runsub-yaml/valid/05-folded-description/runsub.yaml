@@ -1,0 +1,9 @@
+version: 1
+project:
+  name: Folded
+  description: >
+    One line
+    continued.
+services:
+  - id: api
+    role: http

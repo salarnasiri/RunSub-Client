@@ -1,0 +1,24 @@
+{
+  "agents": [
+    {
+      "id": "content-one",
+      "kind": "content",
+      "prompt": "Short content prompt."
+    }
+  ],
+  "findings": [
+    {
+      "message": "slug is a label only; project identity is the cloud UUID",
+      "path": "project.slug",
+      "severity": "note"
+    }
+  ],
+  "manifestSha": "5f8586272f505148cfbcebd83c05a7f3fc924e4df06153d4a3ed08e4b450c2eb",
+  "project": {
+    "name": "Quoted Name",
+    "slug": "quoted-name"
+  },
+  "services": [],
+  "version": 1,
+  "workflows": []
+}

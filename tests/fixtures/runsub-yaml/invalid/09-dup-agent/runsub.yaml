@@ -1,0 +1,8 @@
+version: 1
+agents:
+  - id: a
+    kind: content
+    prompt: "x"
+  - id: a
+    kind: content
+    prompt: "y"

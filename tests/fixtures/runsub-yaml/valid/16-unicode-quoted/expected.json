@@ -1,0 +1,17 @@
+{
+  "agents": [],
+  "findings": [],
+  "manifestSha": "299352faf7721bacaedd65786c2b9b7945152c8ad932801d465a8d83da4804c8",
+  "project": {
+    "description": "Line one\nLine two 😀",
+    "name": "Café Ünïcode é\ttab"
+  },
+  "services": [
+    {
+      "description": "Résumé builder",
+      "id": "web"
+    }
+  ],
+  "version": 1,
+  "workflows": []
+}

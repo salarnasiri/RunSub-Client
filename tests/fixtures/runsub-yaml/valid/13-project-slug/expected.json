@@ -1,0 +1,18 @@
+{
+  "agents": [],
+  "findings": [
+    {
+      "message": "slug is a label only; project identity is the cloud UUID",
+      "path": "project.slug",
+      "severity": "note"
+    }
+  ],
+  "manifestSha": "9c31871317a1dc4d497625c4cf6bf537735e2768bc6ef2f2d5c1f788861b48c2",
+  "project": {
+    "name": "Slugged",
+    "slug": "slugged-app"
+  },
+  "services": [],
+  "version": 1,
+  "workflows": []
+}

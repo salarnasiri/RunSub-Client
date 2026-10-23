@@ -1,0 +1,14 @@
+version: 1
+agents:
+  - id: audit
+    kind: maintenance
+    prompt: |
+      Audit.
+workflows:
+  - id: job
+    steps:
+      - agent: audit
+    schedule:
+      cron: "0 3 * * *"
+      timezone: UTC
+      missed: catch-up

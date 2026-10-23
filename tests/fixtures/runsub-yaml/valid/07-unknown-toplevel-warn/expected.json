@@ -1,0 +1,21 @@
+{
+  "agents": [],
+  "findings": [
+    {
+      "message": "unknown top-level key ignored",
+      "path": "future_flag",
+      "severity": "warning"
+    }
+  ],
+  "manifestSha": "e89385458b367e324c6aa0c390be81e1e57ae9485e3528e83e86d676bba4e306",
+  "project": {
+    "name": "Warn"
+  },
+  "services": [
+    {
+      "id": "web"
+    }
+  ],
+  "version": 1,
+  "workflows": []
+}

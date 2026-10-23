@@ -76,9 +76,10 @@ Owners write those files in their app repo, connect git in RunSub, and separatel
 `runsub.yaml` is the source of truth after git connect — not Compose discovery. Services
 in yaml are **names/roles** only; image digests, mounts, and env values stay host-local
 (for example `services.json`). The client library loads and validates the contract shape
-via `runsub_client.project_config` (requires PyYAML: `pip install '.[yaml]'`) and refuses
-to load `*.example.yaml`. An optional offline `compose_import` helper can report digest
-gaps without reading env values; it does not discover projects.
+via `runsub_client.project_config` (zero-dependency RunSub YAML profile) and refuses
+to load anything other than `runsub.yaml`. Conformance fixtures live under
+`tests/fixtures/runsub-yaml/` (Python + Node). An optional offline `compose_import`
+helper can report digest gaps without reading env values; it does not discover projects.
 
 ## Website control
 
