@@ -69,9 +69,9 @@ This client repo includes **examples only** (not loaded by `install.sh`):
 
 - [`runsub.example.yaml`](runsub.example.yaml) — fictional site (`web` / `worker` / `crawler`)
 - [`runsub.d/`](runsub.d/) — sample long prompt(s)
-- [`docs/runsub-yaml.md`](docs/runsub-yaml.md) — short pointer
+- [`docs/runsub-yaml.md`](docs/runsub-yaml.md) — full v1 specification and agent guide: schema, YAML profile, prompt rules, git-connect allowlist, apply behaviour, worked examples, validation checklist, error codes, and a machine-readable summary
 
-Owners write those files in their app repo, connect git in RunSub, and separately connect a server/environment on the website. Secrets and host credentials never belong in yaml. Full contract: product doc `runsub-yaml-contract.md` (schema sketch and prompt rules).
+Owners write those files in their app repo, connect git in RunSub, and separately connect a server/environment on the website. Secrets and host credentials never belong in yaml. Coding agents that write or review `runsub.yaml` should follow [`docs/runsub-yaml.md`](docs/runsub-yaml.md) and run its validation checklist before opening a PR.
 
 `runsub.yaml` is the source of truth after git connect — not Compose discovery. Services
 in yaml are **names/roles** only; image digests, mounts, and env values stay host-local
@@ -228,7 +228,7 @@ implemented and is not silently emulated.
 
 This initial release does not yet provide one-time enrollment-token exchange, signed
 bootstrap releases, a generic service/config editor on the website, Compose parity
-import, automatic apply of yaml into local schedules, or automatic multi-architecture
+import, or automatic multi-architecture
 image publishing. The installer uses the client-approved native architecture images.
 Existing application schedulers/queues remain inside their own containers. A live
 staging acceptance test is required before moving an existing workload; its deployment
