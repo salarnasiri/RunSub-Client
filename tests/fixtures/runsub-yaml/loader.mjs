@@ -285,9 +285,17 @@ function parseBlock(lines, index, minIndent) {
   return parseScalarLine(lines, index);
 }
 
+// Only LF / CRLF break lines (YAML 1.2). Must match _split_lines in yaml_profile.py;
+// a final newline does not start an extra empty line.
+function splitLines(text) {
+  const lines = text.split('\n');
+  if (lines.length && lines[lines.length - 1] === '') lines.pop();
+  return lines.map((line) => (line.endsWith('\r') ? line.slice(0, -1) : line));
+}
+
 export function parseYaml(text) {
   if (text.startsWith('\ufeff')) text = text.slice(1);
-  const lines = text.split(/\r?\n/);
+  const lines = splitLines(text);
   // Strip a single leading --- document start; any later column-0 marker is multi-doc.
   // Indented `---` is block-scalar text (for example a markdown rule in a prompt).
   let start = 0;
@@ -378,9 +386,11 @@ function scanForbiddenKeys(node, nodePath) {
   }
 }
 
+// Must match _prompt_lines in project_config.py: a final newline ends the last line.
 function promptLines(text) {
   const lines = text.split('\n');
-  return lines.length || (text ? 1 : 0);
+  if (lines[lines.length - 1] === '') lines.pop();
+  return lines.length;
 }
 
 function isRelativeTo(child, parent) {

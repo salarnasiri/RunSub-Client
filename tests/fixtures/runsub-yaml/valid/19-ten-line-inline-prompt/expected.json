@@ -1,0 +1,26 @@
+{
+  "agents": [
+    {
+      "id": "ten-lines",
+      "kind": "content",
+      "prompt": "Line 1 of the prompt.\nLine 2 of the prompt.\nLine 3 of the prompt.\nLine 4 of the prompt.\nLine 5 of the prompt.\nLine 6 of the prompt.\nLine 7 of the prompt.\nLine 8 of the prompt.\nLine 9 of the prompt.\nLine 10 of the prompt.\n"
+    },
+    {
+      "id": "eleven-lines",
+      "kind": "content",
+      "prompt": "Line 1 of the prompt.\nLine 2 of the prompt.\nLine 3 of the prompt.\nLine 4 of the prompt.\nLine 5 of the prompt.\nLine 6 of the prompt.\nLine 7 of the prompt.\nLine 8 of the prompt.\nLine 9 of the prompt.\nLine 10 of the prompt.\nLine 11 of the prompt.\n"
+    }
+  ],
+  "findings": [
+    {
+      "message": "inline prompt is longer than 10 lines; prefer runsub.d/",
+      "path": "agents.eleven-lines.prompt",
+      "severity": "note"
+    }
+  ],
+  "manifestSha": "faefe8df34ef7239313271ecadbee718a17995bf86716d9663730fe542dfc79f",
+  "project": null,
+  "services": [],
+  "version": 1,
+  "workflows": []
+}

@@ -1,0 +1,6 @@
+version: 1
+project:
+  name: Keep Chomp
+  description: |+
+    Last block keeps its trailing blank line.
+

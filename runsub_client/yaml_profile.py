@@ -21,7 +21,7 @@ _NULL = {'null': None, 'Null': None, 'NULL': None, '~': None}
 def parse(text: str):
     if text.startswith('\ufeff'):
         text = text[1:]
-    lines = text.splitlines()
+    lines = _split_lines(text)
     # Strip a single leading --- document start; any later column-0 marker is multi-doc.
     # Indented `---` is block-scalar text (for example a markdown rule in a prompt).
     start = 0
@@ -38,6 +38,15 @@ def parse(text: str):
     if index < len(filtered):
         raise YamlProfileError('E_YAML_PARSE', 'unexpected trailing content at line %d' % (index + 1))
     return value
+
+
+def _split_lines(text: str) -> list:
+    # Only LF / CRLF break lines (YAML 1.2). Must match splitLines in loader.mjs:
+    # str.splitlines() would also break on U+2028, U+0085, form feed, and lone CR.
+    lines = text.split('\n')
+    if lines and lines[-1] == '':
+        lines.pop()
+    return [line[:-1] if line.endswith('\r') else line for line in lines]
 
 
 def _blank_or_comment(line: str) -> bool:

@@ -1,0 +1,11 @@
+{
+  "agents": [],
+  "findings": [],
+  "manifestSha": "7857122282790be7248dbdbeff21f0df6e4c2461fc7749f067f6a8b0c998759b",
+  "project": {
+    "name": "Line separator and form\ffeed stay in the value"
+  },
+  "services": [],
+  "version": 1,
+  "workflows": []
+}
