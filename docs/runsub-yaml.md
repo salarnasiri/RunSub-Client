@@ -711,6 +711,16 @@ Run from the target repository root. All MUST pass.
 10. **References:** every `steps[].agent` exists; every `prompt_file` exists; service ids equal host `services.json` names.
 11. **PR text:** state the `manifestSha`, counts (agents/workflows/schedules/services), which schedules are enabled, and confirm steps 1–9. Public repositories: no private project names in files, titles, bodies, or commit messages.
 
+### 15.1 YA offline lab (non-Subora, no enroll)
+
+Before Y7, acceptance needs a **non-Subora** fixture and proof that yaml schedules reach local SQLite under `repo/*`. On a developer machine (no Pi enroll, no cloud token):
+
+```bash
+./scripts/ya-lab-acceptance.sh
+```
+
+That script runs Y1 conformance, `manifest check` on a copy of `runsub.example.yaml`, applies schedules into a temp SQLite DB, fires a `* * * * *` cron once via `State.tick`, and applies a Y5b **override** that disables the schedule. Full end-to-end (git connect → enrolled host → drift UI) still requires an owner-chosen enroll target (**RS-24**) and a connected fixture repository on `runsub.co.uk`; do not use Subora production for this gate.
+
 ---
 
 ## 16. Portable profile (strictest common rules)
