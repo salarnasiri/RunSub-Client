@@ -60,6 +60,8 @@ class StateTests(unittest.TestCase):
         self.assertTrue(identity)
         with self.assertRaises(ValueError):
             self.state.configure('cloud/reserved', {'steps': [{'kind': 'maintenance'}]})
+        with self.assertRaises(ValueError):
+            self.state.configure('repo/reserved', {'steps': [{'kind': 'maintenance'}]})
 
     def test_apply_plan_reject_paths_and_service_controls(self):
         with self.assertRaises(ValueError):

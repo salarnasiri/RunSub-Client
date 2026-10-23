@@ -50,8 +50,10 @@ class Control:
         self.opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect())
 
     def post(self, action, payload):
-        if action not in {'claim', 'heartbeat', 'complete', 'resume', 'plan', 'identity', 'services'}:
+        if action not in {'claim', 'heartbeat', 'complete', 'resume', 'plan', 'identity', 'services', 'manifest'}:
             raise ValueError('Unsupported action')
+        if action == 'manifest':
+            self._validate_manifest_report(payload)
         encoded = json.dumps(payload).encode()
         if len(encoded) > 8192:
             raise ValueError('Metadata payload too large')
@@ -76,6 +78,37 @@ class Control:
                     raise ValueError('Desired state belongs to another environment')
                 return verified
             return envelope
+
+    @staticmethod
+    def _validate_manifest_report(payload):
+        """Hex + integers + short warning strings only (no prompts/paths/secrets)."""
+        if not isinstance(payload, dict):
+            raise ValueError('Invalid manifest report')
+        allowed = {'manifestSha', 'version', 'workflows', 'schedules', 'services', 'status', 'errorCode', 'warnings'}
+        if set(payload) - allowed:
+            raise ValueError('Unsupported manifest report fields')
+        status = payload.get('status')
+        if status not in {'applied', 'manifest_invalid', 'absent'}:
+            raise ValueError('Invalid manifest status')
+        sha = payload.get('manifestSha')
+        if sha is not None and (not isinstance(sha, str) or not re.fullmatch(r'[a-f0-9]{64}', sha)):
+            raise ValueError('Invalid manifestSha')
+        version = payload.get('version')
+        if version is not None and (type(version) is not int or version < 1 or version > 100):
+            raise ValueError('Invalid manifest version')
+        for key in ('workflows', 'schedules', 'services'):
+            value = payload.get(key, 0)
+            if type(value) is not int or not 0 <= value <= 1000:
+                raise ValueError('Invalid manifest count')
+        code = payload.get('errorCode')
+        if code is not None and (not isinstance(code, str) or not re.fullmatch(r'E_[A-Z0-9_]{1,40}', code)):
+            raise ValueError('Invalid manifest errorCode')
+        warnings = payload.get('warnings', [])
+        if not isinstance(warnings, list) or len(warnings) > 20:
+            raise ValueError('Invalid manifest warnings')
+        for item in warnings:
+            if not isinstance(item, str) or len(item) > 200:
+                raise ValueError('Invalid manifest warning')
 
 
 def validate_job(job):

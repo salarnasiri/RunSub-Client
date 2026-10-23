@@ -71,89 +71,161 @@ def sync_once(state, control):
     return True
 
 
-def main():
+def reconcile_yaml(config, state):
+    """Apply local runsub.yaml into repo/* (offline). Never pulls git."""
+    from .manifest_apply import project_root_from_config, reconcile_repo_manifest, services_path_from_config
+    return reconcile_repo_manifest(
+        state,
+        project_root_from_config(config),
+        services_path=services_path_from_config(config),
+    )
+
+
+def main(argv=None):
     parser = argparse.ArgumentParser()
-    parser.add_argument('--config', required=True)
+    parser.add_argument('--config')
     commands = parser.add_subparsers(dest='command', required=True)
     commands.add_parser('worker')
     commands.add_parser('sync')
     commands.add_parser('services')
-    lifecycle=commands.add_parser('service');lifecycle.add_argument('action',choices=['status','start','stop','restart','logs','deploy']);lifecycle.add_argument('name',nargs='?')
+    lifecycle = commands.add_parser('service')
+    lifecycle.add_argument('action', choices=['status', 'start', 'stop', 'restart', 'logs', 'deploy'])
+    lifecycle.add_argument('name', nargs='?')
     create = commands.add_parser('workflow')
-    create.add_argument('id'); create.add_argument('definition')
+    create.add_argument('id')
+    create.add_argument('definition')
     schedule = commands.add_parser('schedule')
-    schedule.add_argument('id'); schedule.add_argument('workflow'); schedule.add_argument('--every', type=int, required=True)
-    cron=commands.add_parser('cron');cron.add_argument('id');cron.add_argument('workflow');cron.add_argument('expression');cron.add_argument('--timezone',default='UTC');cron.add_argument('--missed',choices=['skip','once','all'],default='once');cron.add_argument('--concurrency',choices=['forbid','allow'],default='forbid')
-    pause = commands.add_parser('pause'); pause.add_argument('schedule')
-    enqueue = commands.add_parser('run'); enqueue.add_argument('workflow')
+    schedule.add_argument('id')
+    schedule.add_argument('workflow')
+    schedule.add_argument('--every', type=int, required=True)
+    cron = commands.add_parser('cron')
+    cron.add_argument('id')
+    cron.add_argument('workflow')
+    cron.add_argument('expression')
+    cron.add_argument('--timezone', default='UTC')
+    cron.add_argument('--missed', choices=['skip', 'once', 'all'], default='once')
+    cron.add_argument('--concurrency', choices=['forbid', 'allow'], default='forbid')
+    pause = commands.add_parser('pause')
+    pause.add_argument('schedule')
+    enqueue = commands.add_parser('run')
+    enqueue.add_argument('workflow')
     commands.add_parser('status')
-    args = parser.parse_args()
+    manifest = commands.add_parser('manifest')
+    manifest_cmds = manifest.add_subparsers(dest='manifest_command', required=True)
+    check = manifest_cmds.add_parser('check')
+    check.add_argument('--repo', default=None, help='Repository root containing runsub.yaml (default /project)')
+    check.add_argument('--services', default=None, help='Optional host services.json for id cross-check')
+    show = manifest_cmds.add_parser('show')
+    show.add_argument('--repo', default=None)
+    show.add_argument('--prompts', action='store_true', help='Include resolved prompt bodies')
+    args = parser.parse_args(argv)
+
+    if args.command == 'manifest':
+        from . import manifest as manifest_cli
+        repo = manifest_cli.resolve_repo(args.repo)
+        if args.manifest_command == 'check':
+            services = Path(args.services) if args.services else None
+            raise SystemExit(manifest_cli.run_check(repo, services))
+        raise SystemExit(manifest_cli.run_show(repo, prompts=args.prompts))
+
+    if not args.config:
+        parser.error('--config is required')
     config = json.loads(Path(args.config).read_text())
     state = State(config['state_db'], config['project_id'])
     if args.command == 'workflow':
-        state.configure(args.id, json.loads(sys.stdin.read() if args.definition=='-' else Path(args.definition).read_text())); return
-    if args.command=='cron':
-        state.cron(args.id,args.workflow,args.expression,args.timezone,args.missed,args.concurrency);return
+        state.configure(args.id, json.loads(sys.stdin.read() if args.definition == '-' else Path(args.definition).read_text()))
+        return
+    if args.command == 'cron':
+        state.cron(args.id, args.workflow, args.expression, args.timezone, args.missed, args.concurrency)
+        return
     if args.command == 'schedule':
-        state.schedule(args.id, args.workflow, args.every); return
+        state.schedule(args.id, args.workflow, args.every)
+        return
     if args.command == 'pause':
         with state.db() as db:
             db.execute('UPDATE schedules SET enabled=0 WHERE id=?', (args.schedule,))
-            db.execute('UPDATE cron_schedules SET enabled=0 WHERE id=?',(args.schedule,))
+            db.execute('UPDATE cron_schedules SET enabled=0 WHERE id=?', (args.schedule,))
         return
     if args.command == 'run':
-        print(state.enqueue(args.workflow)); return
+        print(state.enqueue(args.workflow))
+        return
     if args.command == 'status':
         with state.db() as db:
             print(json.dumps([dict(row) for row in db.execute('SELECT id,status,step,created_at FROM jobs ORDER BY created_at DESC LIMIT 100')]))
         return
-    if args.command in {'services','service'}:
+    if args.command in {'services', 'service'}:
         from .supervisor import Supervisor
-        service_config=json.loads(Path(config['service_config']).read_text())
-        service_config={**service_config,'project_id':state.project_id,'project_root':'/project'}
-        supervisor=Supervisor(service_config,state)
-        if args.command=='service':
-            if args.action=='status':print(json.dumps(supervisor.status()));return
-            if args.name not in {service['name'] for service in supervisor.services}:raise ValueError('Unknown project service')
-            if args.action=='stop':supervisor.stop(args.name)
-            elif args.action=='start':supervisor.resume(args.name)
-            elif args.action=='restart':supervisor.stop(args.name);supervisor.resume(args.name)
-            elif args.action=='logs':subprocess.run(['docker','logs','--tail','100',supervisor.container(args.name)],check=True)
-            elif args.action=='deploy':
+        service_config = json.loads(Path(config['service_config']).read_text())
+        service_config = {**service_config, 'project_id': state.project_id, 'project_root': '/project'}
+        supervisor = Supervisor(service_config, state)
+        if args.command == 'service':
+            if args.action == 'status':
+                print(json.dumps(supervisor.status()))
+                return
+            if args.name not in {service['name'] for service in supervisor.services}:
+                raise ValueError('Unknown project service')
+            if args.action == 'stop':
+                supervisor.stop(args.name)
+            elif args.action == 'start':
+                supervisor.resume(args.name)
+            elif args.action == 'restart':
+                supervisor.stop(args.name)
+                supervisor.resume(args.name)
+            elif args.action == 'logs':
+                subprocess.run(['docker', 'logs', '--tail', '100', supervisor.container(args.name)], check=True)
+            elif args.action == 'deploy':
                 supervisor.resume(args.name)
                 supervisor.reconcile()
             return
-        with open(config['state_db']+'.services.lock','w') as lock:
-            fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
+        with open(config['state_db'] + '.services.lock', 'w') as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
             while True:
                 try:
-                    latest=json.loads(Path(config['service_config']).read_text())
-                    latest={**latest,'project_id':state.project_id,'project_root':'/project'}
+                    latest = json.loads(Path(config['service_config']).read_text())
+                    latest = {**latest, 'project_id': state.project_id, 'project_root': '/project'}
                     from .profiles import validate_services
-                    supervisor.services=validate_services(latest)
-                    supervisor.config=latest
+                    supervisor.services = validate_services(latest)
+                    supervisor.config = latest
                     supervisor.reconcile()
-                except Exception:print('Local project reconciliation needs attention.',flush=True)
+                except Exception:
+                    print('Local project reconciliation needs attention.', flush=True)
                 time.sleep(15)
     # Only one worker per project engine/state, including across restarts.
     with open(config['state_db'] + '.' + args.command + '.lock', 'w') as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         if args.command == 'worker':
-            containers=subprocess.check_output(['docker','ps','--all','--quiet','--filter','label=runsub.project='+state.project_id,'--filter','label=runsub.workload=job'],text=True).split()
-            if any(not re.fullmatch(r'[a-f0-9]{12,64}',identity) for identity in containers):raise ValueError('Unexpected container identity')
-            if containers:subprocess.run(['docker','rm','--force',*containers],check=True,timeout=30)
+            containers = subprocess.check_output(
+                ['docker', 'ps', '--all', '--quiet', '--filter', 'label=runsub.project=' + state.project_id,
+                 '--filter', 'label=runsub.workload=job'],
+                text=True,
+            ).split()
+            if any(not re.fullmatch(r'[a-f0-9]{12,64}', identity) for identity in containers):
+                raise ValueError('Unexpected container identity')
+            if containers:
+                subprocess.run(['docker', 'rm', '--force', *containers], check=True, timeout=30)
             state.recover()
             while True:
-                if not work_once(config, state): time.sleep(1)
+                try:
+                    reconcile_yaml(config, state)
+                except Exception:
+                    pass
+                if not work_once(config, state):
+                    time.sleep(1)
         token_file = Path(config['token_file'])
         control = Control(config['control_url'], token_file.read_text().strip())
         while True:
             try:
+                reconcile_yaml(config, state)
                 state.apply_plan(control.post('plan', {}))
                 sync_once(state, control)
-                with state.db() as db: services=[dict(row) for row in db.execute('SELECT name,status,health FROM service_status ORDER BY name LIMIT 100')]
-                if services:control.post('services',{'services':services})
-            except Exception: pass  # Network failure cannot stop the independent worker.
+                with state.db() as db:
+                    services = [dict(row) for row in db.execute('SELECT name,status,health FROM service_status ORDER BY name LIMIT 100')]
+                if services:
+                    control.post('services', {'services': services})
+                from .manifest_apply import report_payload
+                control.post('manifest', report_payload(state))
+            except Exception:
+                pass  # Network failure cannot stop the independent worker.
             time.sleep(15)
 
 

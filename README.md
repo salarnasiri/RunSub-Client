@@ -78,8 +78,12 @@ in yaml are **names/roles** only; image digests, mounts, and env values stay hos
 (for example `services.json`). The client library loads and validates the contract shape
 via `runsub_client.project_config` (zero-dependency RunSub YAML profile) and refuses
 to load anything other than `runsub.yaml`. Conformance fixtures live under
-`tests/fixtures/runsub-yaml/` (Python + Node). An optional offline `compose_import`
-helper can report digest gaps without reading env values; it does not discover projects.
+`tests/fixtures/runsub-yaml/` (Python + Node). Read-only CLI:
+`runsub-client manifest check|show --repo PATH` (optional `--services` cross-check;
+`--prompts` to print bodies). The worker/sync loops apply agents/schedules under the
+local `repo/*` SQLite namespace, keep last-good on invalid yaml, and report `manifestSha`.
+An optional offline `compose_import` helper can report digest gaps without reading env
+values; it does not discover projects.
 
 ## Website control
 
