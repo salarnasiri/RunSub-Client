@@ -117,7 +117,7 @@ def _resolve_prompt(agent: dict, root: Path, findings: list) -> str:
         raise ProjectConfigError('agent %s prompt_file must be a relative path' % agent['id'])
     path = (root / relative).resolve()
     prompt_root = (root / PROMPT_DIR).resolve()
-    if not path.is_relative_to(prompt_root):
+    if not prompt_root.is_relative_to(root) or not path.is_relative_to(prompt_root):
         raise ProjectConfigError(
             'agent %s prompt_file must stay under %s/' % (agent['id'], PROMPT_DIR)
         )
@@ -354,9 +354,11 @@ def parse_project_config(data: dict, root) -> dict:
 def load_project_config(root, path: Path | None = None) -> dict:
     """Load and validate runsub.yaml from a repository root."""
     root = Path(root).resolve()
-    config_path = Path(path).resolve() if path else find_config_path(root)
+    config_path = Path(path) if path else find_config_path(root)
     if config_path is None:
         raise ProjectConfigError('no runsub.yaml or runsub.yml in %s' % root)
+    # Resolve before the root check so a symlink escape cannot be read.
+    config_path = config_path.resolve()
     if config_path.name.endswith(EXAMPLE_SUFFIX) or config_path.name == 'runsub.example.yaml':
         raise ProjectConfigError('refusing to load example config %s' % config_path.name)
     if not config_path.is_relative_to(root):

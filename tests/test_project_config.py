@@ -107,6 +107,26 @@ class ProjectConfigTests(unittest.TestCase):
             project_config.parse_project_config(data, self.root)
         self.assertIn('host runtime', str(ctx.exception))
 
+    def test_symlinked_config_outside_root_rejected(self):
+        outside = tempfile.TemporaryDirectory()
+        self.addCleanup(outside.cleanup)
+        target = Path(outside.name) / 'runsub.yaml'
+        target.write_text(yaml.safe_dump(MINIMAL), encoding='utf-8')
+        (self.root / 'runsub.yaml').symlink_to(target)
+        with self.assertRaisesRegex(ProjectConfigError, 'escapes repository root'):
+            project_config.load_project_config(self.root)
+
+    def test_symlinked_prompt_dir_outside_root_rejected(self):
+        outside = tempfile.TemporaryDirectory()
+        self.addCleanup(outside.cleanup)
+        (Path(outside.name) / 'leak.md').write_text('OUTSIDE_SENTINEL\n', encoding='utf-8')
+        repo = self.root / 'repo'
+        repo.mkdir()
+        (repo / 'runsub.d').symlink_to(outside.name)
+        data = {'version': 1, 'agents': [{'id': 'x', 'kind': 'content', 'prompt_file': 'runsub.d/leak.md'}]}
+        with self.assertRaisesRegex(ProjectConfigError, 'must stay under'):
+            project_config.parse_project_config(data, repo)
+
     def test_shipped_example_matches_contract(self):
         repo = Path(__file__).resolve().parents[1]
         data = project_config.load_yaml_mapping(repo / 'runsub.example.yaml')
