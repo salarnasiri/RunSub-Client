@@ -80,7 +80,11 @@ class State:
         if envelope.get('projectId', self.project_id) != self.project_id:
             raise ValueError('Desired state belongs to another project')
         plan = envelope['plan']
-        if not isinstance(plan, dict) or set(plan)-{'workflows','schedules','services'} or not {'workflows','schedules'} <= set(plan) or len(plan['workflows']) > 20 or len(plan['schedules']) > 20:
+        if not isinstance(plan, dict):
+            raise ValueError('Invalid plan')
+        if 'overrides' in plan:
+            return self._apply_override_plan(envelope)
+        if set(plan)-{'workflows','schedules','services'} or not {'workflows','schedules'} <= set(plan) or len(plan['workflows']) > 20 or len(plan['schedules']) > 20:
             raise ValueError('Invalid plan')
         workflows = {}
         for workflow in plan['workflows']:
@@ -112,6 +116,43 @@ class State:
             for schedule in plan['schedules']:
                 db.execute('INSERT INTO schedules VALUES(?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET workflow_id=excluded.workflow_id,interval_seconds=excluded.interval_seconds,enabled=excluded.enabled',
                            ('cloud/' + schedule['id'], 'cloud/' + schedule['workflowId'], schedule['intervalSeconds'], time.time() + schedule['intervalSeconds'], int(schedule['enabled'])))
+            db.execute('INSERT INTO control_revision VALUES(1,?) ON CONFLICT(id) DO UPDATE SET revision=excluded.revision', (envelope['revision'],))
+        return True
+
+    def _apply_override_plan(self, envelope):
+        """Y5b: enable/disable repo/* schedules and declared services only."""
+        plan = envelope['plan']
+        if set(plan) - {'overrides', 'manifestSha'} or not isinstance(plan.get('overrides'), dict):
+            raise ValueError('Invalid plan')
+        overrides = plan['overrides']
+        if set(overrides) - {'schedules', 'services'}:
+            raise ValueError('Invalid plan')
+        schedules = overrides.get('schedules') or []
+        services = overrides.get('services') or []
+        if not isinstance(schedules, list) or len(schedules) > 20 or not isinstance(services, list) or len(services) > 100:
+            raise ValueError('Invalid plan')
+        from .manifest_apply import REPO_PREFIX
+        for schedule in schedules:
+            if set(schedule) != {'id', 'enabled'} or not re.fullmatch(r'[a-zA-Z0-9_-]{1,60}', schedule['id']) or type(schedule['enabled']) is not bool:
+                raise ValueError('Invalid schedule override')
+        for service in services:
+            if set(service) != {'name', 'enabled'} or not re.fullmatch(r'[a-z0-9][a-z0-9_.-]{0,62}', service['name']) or type(service['enabled']) is not bool:
+                raise ValueError('Invalid service override')
+        with self.db() as db:
+            db.execute('BEGIN IMMEDIATE')
+            old = db.execute('SELECT revision FROM control_revision WHERE id=1').fetchone()
+            if old and envelope['revision'] <= old[0]:
+                return False
+            for service in services:
+                db.execute(
+                    'INSERT INTO service_overrides VALUES(?,?) ON CONFLICT(name) DO UPDATE SET enabled=excluded.enabled',
+                    (service['name'], int(service['enabled'])),
+                )
+            for schedule in schedules:
+                schedule_id = REPO_PREFIX + schedule['id']
+                enabled = int(schedule['enabled'])
+                db.execute('UPDATE schedules SET enabled=? WHERE id=?', (enabled, schedule_id))
+                db.execute('UPDATE cron_schedules SET enabled=? WHERE id=?', (enabled, schedule_id))
             db.execute('INSERT INTO control_revision VALUES(1,?) ON CONFLICT(id) DO UPDATE SET revision=excluded.revision', (envelope['revision'],))
         return True
 

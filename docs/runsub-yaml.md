@@ -430,7 +430,7 @@ The loader produces a normalized manifest with exactly these keys: `agents`, `fi
 
 `manifestSha = sha256( UTF-8( JSON with sorted keys, separators "," and ":", non-ASCII unescaped ) )` of that manifest. Python and the Node reference loader produce identical hashes for every corpus case. Changing any prompt text, schedule field, id, or finding changes `manifestSha`. It is the drift key: the website compares the repo-HEAD hash with each environment's reported hash (`in_sync`, `client_behind_or_ahead`, `client_invalid`, `not_reported`; Y5b).
 
-The website's current loader builds its own manifest shape, so its stored hash is not yet comparable with the client's. Do not compare them by hand until the website vendors the Y1 corpus.
+Y1 corpus parity is enforced in CI on both runtimes. Drift labels on the project Servers card compare repository `manifestSha` with each environment's reported hash.
 
 ### Status values
 
@@ -651,7 +651,7 @@ The client writes `repo/nightly-report` with its cron row **disabled**. Nothing 
 
 | From | To | Rule |
 |------|----|------|
-| Docker Compose `services:` | `services[]` ids | Copy each Compose service **name** as `id` (lowercase; must match `^[a-z0-9][a-z0-9_.-]{0,62}$`). Copy nothing else. Images, env, volumes, ports go to host `services.json` via the installer, not yaml. `runsub-client init --from-compose` (Y6) will draft both files for review. |
+| Docker Compose `services:` | `services[]` ids | Copy each Compose service **name** as `id` (lowercase; must match `^[a-z0-9][a-z0-9_.-]{0,62}$`). Copy nothing else. Images, env, volumes, ports go to host `services.json` via the installer, not yaml. Offline draft: `runsub-client init --from-compose PATH [--out DIR] [--digests digests.json]` (PyYAML dev tool only; never writes without `--out`). |
 | In-container cron / host crontab | `workflows[]` + `schedule` | Only if the job is a RunSub agent kind. Otherwise leave it where it is. If declared, use `enabled: false` (§12). |
 | Client CLI `workflow` / `cron` | yaml workflows | Optional. CLI ids keep working; yaml ids live under `repo/*`. Avoid declaring the same job in both. |
 | Website plan editor (`cloud/*` ids) | yaml workflows | Yaml projects move to override-only plans (Y5b). Do not define the same job in both. |

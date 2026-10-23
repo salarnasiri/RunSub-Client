@@ -92,6 +92,30 @@ class StateTests(unittest.TestCase):
                 'workflows': [], 'schedules': [], 'services': [{'name': 'Bad', 'enabled': True}],
             }})
 
+    def test_apply_override_plan_repo_schedules(self):
+        from runsub_client.manifest_apply import REPO_PREFIX
+        encoded = State.workflow({'steps': [{'kind': 'maintenance'}]})
+        with self.state.db() as db:
+            db.execute('INSERT INTO workflows VALUES(?,?,1)', (REPO_PREFIX + 'nightly', encoded))
+            db.execute(
+                'INSERT INTO cron_schedules VALUES(?,?,?,?,?,?,1,?)',
+                (REPO_PREFIX + 'nightly', REPO_PREFIX + 'nightly', '0 3 * * *', 'UTC', 'once', 0, 'forbid'),
+            )
+        override = {
+            'revision': 3,
+            'plan': {
+                'manifestSha': 'a' * 64,
+                'overrides': {
+                    'schedules': [{'id': 'nightly', 'enabled': False}],
+                    'services': [{'name': 'web', 'enabled': False}],
+                },
+            },
+        }
+        self.assertTrue(self.state.apply_plan(override))
+        with self.state.db() as db:
+            self.assertEqual(db.execute('SELECT enabled FROM cron_schedules WHERE id=?', (REPO_PREFIX + 'nightly',)).fetchone()[0], 0)
+            self.assertEqual(db.execute('SELECT enabled FROM service_overrides WHERE name=?', ('web',)).fetchone()[0], 0)
+
     def test_workflow_validation_edges(self):
         with self.assertRaises(ValueError):
             State.workflow({'steps': [], 'extra': 1})

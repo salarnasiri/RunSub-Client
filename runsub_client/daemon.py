@@ -118,7 +118,33 @@ def main(argv=None):
     show = manifest_cmds.add_parser('show')
     show.add_argument('--repo', default=None)
     show.add_argument('--prompts', action='store_true', help='Include resolved prompt bodies')
+    init = commands.add_parser('init', help='Offline bootstrap helpers (never writes without --out)')
+    init.add_argument('--from-compose', dest='compose', type=Path, help='Docker Compose file to draft from')
+    init.add_argument('--out', type=Path, help='Write drafts here (required to emit files)')
+    init.add_argument('--digests', type=Path, help='Optional JSON map of image tag → sha256 digest')
+    init.add_argument('--project-name', default=None, help='Project label for runsub.yaml draft')
     args = parser.parse_args(argv)
+
+    if args.command == 'init':
+        if not args.compose:
+            parser.error('init requires --from-compose PATH')
+        from .compose_import import ComposeImportError
+        from .compose_bootstrap import init_from_compose
+        try:
+            result = init_from_compose(
+                args.compose,
+                out_dir=args.out,
+                digests_path=args.digests,
+                project_name=args.project_name,
+            )
+        except ComposeImportError as error:
+            print(str(error), file=sys.stderr)
+            raise SystemExit(2)
+        if args.out:
+            print('Wrote drafts to %s (review before git commit or install).' % args.out, flush=True)
+        else:
+            print(json.dumps({'blockers': result['blockers'], 'services': len(result['services_json']['services'])}, indent=2))
+        raise SystemExit(1 if result['blockers'] else 0)
 
     if args.command == 'manifest':
         from . import manifest as manifest_cli
