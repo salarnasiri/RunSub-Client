@@ -32,7 +32,7 @@ RunSub has two independent connect steps. Neither depends on the other being don
 | Step | What the owner does | What it provides | Lives in |
 |------|---------------------|------------------|----------|
 | **Git connect** (definition) | Writes `runsub.yaml` (+ `runsub.d/`) and connects the repo on the RunSub website | Project name, agents, prompts, workflows, schedules, service **ids** | The git repository |
-| **Server connect** (environment) | Creates an environment on the website, gets a one-time token, installs the client on a host | Enrollment, credentials, reachability, live health, image digests, mounts, env | The host and the website's credential store |
+| **Server connect** (environment) | Creates an environment on the website, saves its scoped environment token privately, installs the client on a host | Enrollment, credentials, reachability, live health, image digests, mounts, env | The host and the website's credential store |
 
 | Connected | Result |
 |-----------|--------|
@@ -61,7 +61,7 @@ Rules:
 - `runsub.d/` **SHOULD** be flat. The contract and the client accept nested paths such as `runsub.d/team/brief.md`, but the website fetcher only lists the top level of `runsub.d/`, so nested prompts fail on the website with `E_PROMPT_PATH` ("Missing prompt file").
 - Prompt filenames **SHOULD** match `^[A-Za-z0-9][A-Za-z0-9._-]*\.md$` (lowercase `.md`; first character alphanumeric). The website rejects other shapes.
 - A `runsub.d/README.md` is allowed. It counts toward the 50-file cap and is fetched by the website but ignored unless referenced.
-- Non-`.md` files and subfolders in `runsub.d/` count toward the 50-entry cap but are never used. Do not put them there.
+- Non-`.md` files in `runsub.d/` count toward the cap but are never used, and so do subfolders: the client counts every file under `runsub.d/` recursively, and the website counts every top-level entry, folders included. Do not put them there.
 
 ---
 
