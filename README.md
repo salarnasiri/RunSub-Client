@@ -58,6 +58,21 @@ and directory restarts the existing stack without replacing its configuration.
 `--uninstall` stops that project stack and preserves its data volumes. The agent image is copied into the isolated engine and runs by its
 immutable local image ID with `--pull=never`.
 
+## Project definition (`runsub.yaml`)
+
+Application repos declare RunSub config at the **repository root**:
+
+- `runsub.yaml` — metadata, agents, workflows/schedules, services, short prompts
+- `runsub.d/` — optional longer prompt `.md` files referenced from yaml
+
+This client repo includes **examples only** (not loaded by `install.sh`):
+
+- [`runsub.example.yaml`](runsub.example.yaml) — fictional site (`web` / `worker` / `crawler`)
+- [`runsub.d/`](runsub.d/) — sample long prompt(s)
+- [`docs/runsub-yaml.md`](docs/runsub-yaml.md) — short pointer
+
+Owners write those files in their app repo, connect git in RunSub, and separately connect a server/environment on the website. Secrets and host credentials never belong in yaml. Full contract: product doc `runsub-yaml-contract.md` (schema sketch and prompt rules).
+
 ## Website control
 
 Use **Connections → Manage automation** to configure an agent and recurring interval.
