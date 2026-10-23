@@ -88,7 +88,7 @@ values; it does not discover projects.
 
 ## Website control
 
-Use **Connections → Manage automation** to configure an agent and recurring interval.
+Use **Servers → Manage automation** to configure an agent and recurring interval.
 The client downloads a versioned plan; schedules execute locally after that plan has
 arrived. Website pause changes take effect once synchronized. Create individual tasks
 from the normal task interface. Only a scoped environment token can claim its jobs or

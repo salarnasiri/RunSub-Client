@@ -26,6 +26,7 @@ const EXEC_KEYS = new Set([
   'image', 'command', 'entrypoint', 'env', 'environment', 'env_files', 'volumes',
   'ports', 'docker_socket', 'cap_add', 'token',
 ]);
+const SECRET_SHAPED_KEY = /^(api[_-]?key|credential|token|password.*|passwd|secret.*)$/i;
 
 const AGENT_ID = /^[a-zA-Z0-9_-]{1,60}$/;
 const WORKFLOW_ID = AGENT_ID;
@@ -376,7 +377,7 @@ function scanForbiddenKeys(node, nodePath) {
       if (EXEC_KEYS.has(key) || EXEC_KEYS.has(lowered)) {
         throw projectConfigError('E_EXEC_FIELD', `${here}: execution fields belong in host services.json`);
       }
-      if (lowered === 'token' || lowered.startsWith('secret') || lowered.startsWith('password')) {
+      if (SECRET_SHAPED_KEY.test(lowered)) {
         throw projectConfigError('E_SECRET', `${here}: secret-shaped keys are forbidden in yaml`);
       }
       scanForbiddenKeys(value, here);

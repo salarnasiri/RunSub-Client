@@ -45,6 +45,10 @@ SLUG = re.compile(r'^[a-z0-9][a-z0-9-]{0,62}$')
 MISSED_YAML = {'skip', 'once', 'catch-up'}
 CONCURRENCY = {'forbid', 'allow'}
 AGENT_KINDS = {'maintenance', 'content'}
+SECRET_SHAPED_KEY = re.compile(
+    r'^(api[_-]?key|credential|token|password.*|passwd|secret.*)$',
+    re.I,
+)
 
 
 class ProjectConfigError(ValueError):
@@ -67,7 +71,7 @@ def _scan_forbidden_keys(node, path: str):
                     'E_EXEC_FIELD',
                     '%s: execution fields belong in host services.json' % here,
                 )
-            if lowered == 'token' or lowered.startswith('secret') or lowered.startswith('password'):
+            if SECRET_SHAPED_KEY.match(lowered):
                 raise ProjectConfigError('E_SECRET', '%s: secret-shaped keys are forbidden in yaml' % here)
             _scan_forbidden_keys(value, here)
     elif isinstance(node, list):
