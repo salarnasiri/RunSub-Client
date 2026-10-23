@@ -19,7 +19,9 @@ Runsub token or connection and omits the sync container.
 
 The worker and sync processes share a project-local SQLite volume. Only sync receives
 the environment credential, as a file secret. Each project has distinct networks,
-volumes, engine, state, artifact storage, and credentials. Nothing publishes a port.
+volumes, engine, state, artifact storage, and credentials. The runtime (engine,
+worker, sync) publishes no host ports. Optional long-lived services may bind
+loopback only (`127.0.0.1:host:container`); they never publish on all interfaces.
 
 ## Install
 
@@ -202,3 +204,7 @@ client-approved native architecture images. Existing application schedulers/queu
 remain inside their own containers. A live staging acceptance test is required before
 moving an existing workload; its deployment scripts and application behavior must not
 be changed automatically by this runtime.
+
+The executor still accepts a legacy `hosted_content` environment type for older plan
+compatibility. It is deprecated: new installations use `client` only. There is no
+hosted agent pool in this runtime.

@@ -35,6 +35,10 @@ class ServicesTests(unittest.TestCase):
     def test_socket_system_binds_and_project_escape_rejected(self):
         for patch in [{'docker_socket':True},{'network':'host'},{'cap_add':['SYS_ADMIN']},{'volumes':[{'type':'bind','src':'/etc','dst':'/etc'}]}]:
             with self.assertRaises(ValueError):profiles.validate_service(service(**patch),P,str(self.root))
+        with self.assertRaisesRegex(ValueError, 'Docker socket'):
+            profiles.validate_service(service(volumes=[{'type':'bind','src':'/var/run/docker.sock','dst':'/var/run/docker.sock'}]),P,str(self.root))
+        with self.assertRaisesRegex(ValueError, 'Docker socket'):
+            profiles.validate_services({'project_id':P,'project_root':str(self.root),'allow_docker_socket':True,'services':[service()]})
         (self.root/'escape').symlink_to('/etc')
         with self.assertRaises(ValueError):profiles.validate_service(service(volumes=[{'type':'bind','src':str(self.root/'escape'),'dst':'/x'}]),P,str(self.root))
         with self.assertRaises(ValueError):profiles.validate_services({'project_id':P,'project_root':str(self.root),'services':[service(depends_on=['worker'])]})

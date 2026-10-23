@@ -98,8 +98,11 @@ def docker_command(config, job, name):
     expected = 'repository_audit' if job['kind'] == 'maintenance' else 'content_brief'
     if job.get('operation') != expected or job['kind'] not in {'maintenance', 'content'}:
         raise ValueError('Unsupported operation')
+    # `hosted_content` is a deprecated legacy environment type kept for plan
+    # compatibility with older control-plane responses. New installs use `client`
+    # only; prefer client-platform local execution over any hosted-pool model.
     if config['environment_type'] == 'hosted_content' and job['kind'] != 'content':
-        raise ValueError('Hosted pool refuses maintenance')
+        raise ValueError('Hosted content environments refuse maintenance jobs')
     if config['environment_type'] not in {'client', 'hosted_content'} or not DIGEST.fullmatch(config['image']):
         raise ValueError('Use an approved digest-pinned image and environment type')
     args = ['docker', 'run', '--rm', '--pull=never', '--name', name, '--network', 'none',
@@ -195,7 +198,7 @@ def run_once(config, control):
 
 
 def main():
-    parser = argparse.ArgumentParser(description='Runsub client/hosted-content connector')
+    parser = argparse.ArgumentParser(description='RunSub client connector (outbound sync and local job execution)')
     parser.add_argument('--config', required=True)
     parser.add_argument('--once', action='store_true')
     args = parser.parse_args()
