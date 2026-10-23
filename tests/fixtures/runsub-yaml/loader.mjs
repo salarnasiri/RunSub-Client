@@ -114,10 +114,17 @@ function decodeDoubleQuoted(token) {
   return out;
 }
 
+// Anchors, aliases, and tags can only open a node; mid-text `*`, `&`, `!` are plain text.
+function checkNodeProperties(token) {
+  if (/^[&*]\S/.test(token)) throw yamlProfileError('E_YAML_ANCHOR', 'anchors and aliases are not allowed');
+  if (token.startsWith('!')) throw yamlProfileError('E_YAML_TAG', 'YAML tags are not allowed');
+}
+
 function parseScalarToken(token) {
   if (token.startsWith('{') || token.startsWith('[')) {
     throw yamlProfileError('E_YAML_FLOW', 'flow collections are not allowed');
   }
+  checkNodeProperties(token);
   if (token.length >= 2 && token[0] === '"' && token[token.length - 1] === '"') {
     return decodeDoubleQuoted(token);
   }
@@ -146,29 +153,30 @@ function parseBlockScalar(lines, index, minIndent, style, chomp = '') {
     collected.push(line.slice(blockIndent));
     index++;
   }
+  let trailing = 0;
+  while (collected.length && collected[collected.length - 1] === '') {
+    collected.pop();
+    trailing++;
+  }
   let text;
   if (style === '|') {
     text = collected.join('\n');
-    if (chomp !== '-') text += '\n';
-    else if (text.endsWith('\n')) text = text.slice(0, -1);
   } else {
-    const parts = [];
-    let paragraph = [];
+    // Folded `>`: single breaks become spaces; each blank line is one kept newline.
+    text = '';
+    let breaks = 0;
     for (const row of collected) {
       if (!row.trim()) {
-        if (paragraph.length) {
-          parts.push(paragraph.join(' '));
-          paragraph = [];
-        }
-        parts.push('');
-      } else paragraph.push(row.trim());
-    }
-    if (paragraph.length) parts.push(paragraph.join(' '));
-    text = parts.join('\n');
-    if (chomp !== '-') {
-      if (!text.endsWith('\n')) text += '\n';
+        breaks++;
+        continue;
+      }
+      if (text) text += breaks ? '\n'.repeat(breaks) : ' ';
+      else text += '\n'.repeat(breaks);
+      text += row.trim();
+      breaks = 0;
     }
   }
+  if (collected.length && chomp !== '-') text += '\n'.repeat(chomp === '+' ? 1 + trailing : 1);
   return { value: text, index };
 }
 
@@ -197,6 +205,8 @@ function parseMapping(lines, index, mapIndent) {
     const colon = stripped.indexOf(':');
     const key = stripped.slice(0, colon).trim();
     if (!key) throw yamlProfileError('E_YAML_PARSE', `empty key at line ${index + 1}`);
+    checkNodeProperties(key);
+    if (key === '<<') throw yamlProfileError('E_YAML_MERGE', 'merge keys are not allowed');
     if (Object.hasOwn(result, key)) {
       throw yamlProfileError('E_YAML_DUP_KEY', `duplicate key '${key}'`);
     }
@@ -245,12 +255,11 @@ function parseSequence(lines, index, seqIndent) {
       throw yamlProfileError('E_YAML_FLOW', 'flow mappings are not allowed');
     } else if (item.includes(':') && !item.startsWith("'") && !item.startsWith('"')) {
       const fake = [' '.repeat(seqIndent + 2) + item];
+      // Blank and comment-looking lines stay: they may be block-scalar content.
       while (index < lines.length) {
         const nxt = indent(lines[index]);
-        if (nxt > seqIndent) {
+        if (nxt > seqIndent || nxt === -1) {
           fake.push(lines[index]);
-          index++;
-        } else if (nxt === -1) {
           index++;
         } else break;
       }
@@ -279,24 +288,13 @@ function parseBlock(lines, index, minIndent) {
 export function parseYaml(text) {
   if (text.startsWith('\ufeff')) text = text.slice(1);
   const lines = text.split(/\r?\n/);
-  const anchorRe = /(^|\s)[&*][A-Za-z_][A-Za-z0-9_-]*/;
-  for (const line of lines) {
-    if (line.trimStart().startsWith('#')) continue;
-    if (anchorRe.test(line)) {
-      throw yamlProfileError('E_YAML_ANCHOR', 'anchors and aliases are not allowed');
-    }
-    if (/(^|\s)!!/.test(line)) {
-      throw yamlProfileError('E_YAML_TAG', 'YAML tags are not allowed');
-    }
-    if (/(^|\s)<<\s*:/.test(line)) {
-      throw yamlProfileError('E_YAML_MERGE', 'merge keys are not allowed');
-    }
-  }
+  // Strip a single leading --- document start; any later column-0 marker is multi-doc.
+  // Indented `---` is block-scalar text (for example a markdown rule in a prompt).
   let start = 0;
-  if (lines.length && lines[0].trim() === '---') start = 1;
+  if (lines.length && lines[0].trimEnd() === '---') start = 1;
   const filtered = [];
   for (const line of lines.slice(start)) {
-    if (line.trim() === '---' || line.trim() === '...') {
+    if (line.trimEnd() === '---' || line.trimEnd() === '...' || line.startsWith('--- ')) {
       throw yamlProfileError('E_YAML_MULTI_DOC', 'multi-document YAML is not allowed');
     }
     filtered.push(line);

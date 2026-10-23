@@ -11,7 +11,7 @@ FIXTURES = Path(__file__).resolve().parent / 'fixtures' / 'runsub-yaml'
 class RunsubYamlFixtureTests(unittest.TestCase):
     def test_valid_corpus_size_and_sha(self):
         cases = sorted(path for path in (FIXTURES / 'valid').iterdir() if path.is_dir())
-        self.assertGreaterEqual(len(cases), 15)
+        self.assertGreaterEqual(len(cases), 16)
         for case in cases:
             with self.subTest(case=case.name):
                 result = project_config.load_project_config(case)
@@ -22,7 +22,7 @@ class RunsubYamlFixtureTests(unittest.TestCase):
 
     def test_invalid_corpus_size_and_codes(self):
         cases = sorted(path for path in (FIXTURES / 'invalid').iterdir() if path.is_dir())
-        self.assertGreaterEqual(len(cases), 21)
+        self.assertGreaterEqual(len(cases), 22)
         for case in cases:
             with self.subTest(case=case.name):
                 code = (case / 'error.txt').read_text(encoding='utf-8').strip()

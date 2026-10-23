@@ -22,20 +22,14 @@ def parse(text: str):
     if text.startswith('\ufeff'):
         text = text[1:]
     lines = text.splitlines()
-    # Anchors/aliases are `&name` / `*name` tokens — not bare `*` (e.g. cron fields).
-    if any(re.search(r'(^|\s)[&*][A-Za-z_][A-Za-z0-9_-]*', line) and not line.lstrip().startswith('#') for line in lines):
-        raise YamlProfileError('E_YAML_ANCHOR', 'anchors and aliases are not allowed')
-    if any(re.search(r'(^|\s)!!', line) for line in lines):
-        raise YamlProfileError('E_YAML_TAG', 'YAML tags are not allowed')
-    if any(re.search(r'(^|\s)<<\s*:', line) for line in lines):
-        raise YamlProfileError('E_YAML_MERGE', 'merge keys are not allowed')
-    # Strip a single leading --- document start; any later --- / ... is multi-doc.
+    # Strip a single leading --- document start; any later column-0 marker is multi-doc.
+    # Indented `---` is block-scalar text (for example a markdown rule in a prompt).
     start = 0
-    if lines and lines[0].strip() == '---':
+    if lines and lines[0].rstrip() == '---':
         start = 1
     filtered = []
     for line in lines[start:]:
-        if line.strip() in {'---', '...'}:
+        if line.rstrip() in {'---', '...'} or line.startswith('--- '):
             raise YamlProfileError('E_YAML_MULTI_DOC', 'multi-document YAML is not allowed')
         filtered.append(line)
     value, index = _parse_block(filtered, 0, 0)
@@ -112,6 +106,9 @@ def _parse_mapping(lines, index, indent):
         key = key.strip()
         if not key:
             raise YamlProfileError('E_YAML_PARSE', 'empty key at line %d' % (index + 1))
+        _check_node_properties(key)
+        if key == '<<':
+            raise YamlProfileError('E_YAML_MERGE', 'merge keys are not allowed')
         if key in result:
             raise YamlProfileError('E_YAML_DUP_KEY', 'duplicate key %r' % key)
         rest = rest.strip()
@@ -162,12 +159,11 @@ def _parse_sequence(lines, index, indent):
             # Re-parse as a mapping by synthesizing a virtual line.
             fake = [' ' * (indent + 2) + item]
             # Continue consuming following lines at deeper indent into fake buffer.
+            # Blank and comment-looking lines stay: they may be block-scalar content.
             while index < len(lines):
                 nxt = _indent(lines[index])
-                if nxt > indent:
+                if nxt > indent or nxt == -1:
                     fake.append(lines[index])
-                    index += 1
-                elif nxt == -1:
                     index += 1
                 else:
                     break
@@ -194,30 +190,28 @@ def _parse_block_scalar(lines, index, min_indent, style, chomp=''):
             block_indent = indent
         collected.append(line[block_indent:])
         index += 1
+    trailing = 0
+    while collected and collected[-1] == '':
+        collected.pop()
+        trailing += 1
     if style == '|':
         text = '\n'.join(collected)
-        if chomp != '-':
-            text += '\n'
-        elif text.endswith('\n'):
-            text = text[:-1]
     else:
-        # Folded `>`
-        parts = []
-        paragraph = []
+        # Folded `>`: single breaks become spaces; each blank line is one kept newline.
+        text = ''
+        breaks = 0
         for row in collected:
             if not row.strip():
-                if paragraph:
-                    parts.append(' '.join(paragraph))
-                    paragraph = []
-                parts.append('')
+                breaks += 1
+                continue
+            if text:
+                text += '\n' * breaks if breaks else ' '
             else:
-                paragraph.append(row.strip())
-        if paragraph:
-            parts.append(' '.join(paragraph))
-        text = '\n'.join(parts)
-        if chomp != '-':
-            if not text.endswith('\n'):
-                text += '\n'
+                text += '\n' * breaks
+            text += row.strip()
+            breaks = 0
+    if collected and chomp != '-':
+        text += '\n' * (1 + trailing if chomp == '+' else 1)
     return text, index
 
 
@@ -267,9 +261,18 @@ def _decode_double_quoted(token: str) -> str:
     return ''.join(out)
 
 
+def _check_node_properties(token: str):
+    # Anchors, aliases, and tags can only open a node; mid-text `*`, `&`, `!` are plain text.
+    if re.match(r'[&*][^\s]', token):
+        raise YamlProfileError('E_YAML_ANCHOR', 'anchors and aliases are not allowed')
+    if token.startswith('!'):
+        raise YamlProfileError('E_YAML_TAG', 'YAML tags are not allowed')
+
+
 def _parse_scalar_token(token: str):
     if token.startswith('{') or token.startswith('['):
         raise YamlProfileError('E_YAML_FLOW', 'flow collections are not allowed')
+    _check_node_properties(token)
     if len(token) >= 2 and token[0] == token[-1] == '"':
         return _decode_double_quoted(token)
     if len(token) >= 2 and token[0] == token[-1] == "'":
