@@ -44,8 +44,8 @@ if (validCases.length < 15) {
   console.error(`valid corpus too small: ${validCases.length} (need >= 15)`);
   process.exit(1);
 }
-if (invalidCases.length < 20) {
-  console.error(`invalid corpus too small: ${invalidCases.length} (need >= 20)`);
+if (invalidCases.length < 21) {
+  console.error(`invalid corpus too small: ${invalidCases.length} (need >= 21)`);
   process.exit(1);
 }
 

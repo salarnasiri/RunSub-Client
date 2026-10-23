@@ -22,7 +22,7 @@ class RunsubYamlFixtureTests(unittest.TestCase):
 
     def test_invalid_corpus_size_and_codes(self):
         cases = sorted(path for path in (FIXTURES / 'invalid').iterdir() if path.is_dir())
-        self.assertGreaterEqual(len(cases), 20)
+        self.assertGreaterEqual(len(cases), 21)
         for case in cases:
             with self.subTest(case=case.name):
                 code = (case / 'error.txt').read_text(encoding='utf-8').strip()

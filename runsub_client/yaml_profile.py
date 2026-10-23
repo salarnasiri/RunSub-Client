@@ -227,11 +227,51 @@ def _parse_scalar_line(lines, index):
     return _parse_scalar_token(stripped), index
 
 
+_SIMPLE_ESCAPES = {'n': '\n', 'r': '\r', 't': '\t', 'b': '\b', 'f': '\f', '\\': '\\', "'": "'", '"': '"'}
+_HEX_ESCAPE_WIDTH = {'x': 2, 'u': 4, 'U': 8}
+_HEX = re.compile(r'[0-9a-fA-F]+')
+
+
+def _decode_double_quoted(token: str) -> str:
+    # Must stay byte-for-byte identical to decodeDoubleQuoted in loader.mjs (manifestSha parity).
+    body = token[1:-1]
+    out = []
+    i = 0
+    while i < len(body):
+        ch = body[i]
+        if ch != '\\':
+            out.append(ch)
+            i += 1
+            continue
+        i += 1
+        if i >= len(body):
+            out.append('\\')
+            break
+        ch = body[i]
+        if ch in _SIMPLE_ESCAPES:
+            out.append(_SIMPLE_ESCAPES[ch])
+            i += 1
+        elif ch in _HEX_ESCAPE_WIDTH:
+            width = _HEX_ESCAPE_WIDTH[ch]
+            digits = body[i + 1:i + 1 + width]
+            if len(digits) != width or not _HEX.fullmatch(digits):
+                raise YamlProfileError('E_YAML_PARSE', 'invalid \\%s escape' % ch)
+            point = int(digits, 16)
+            if point > 0x10FFFF or 0xD800 <= point <= 0xDFFF:
+                raise YamlProfileError('E_YAML_PARSE', 'invalid \\%s escape' % ch)
+            out.append(chr(point))
+            i += 1 + width
+        else:
+            out.append(ch)
+            i += 1
+    return ''.join(out)
+
+
 def _parse_scalar_token(token: str):
     if token.startswith('{') or token.startswith('['):
         raise YamlProfileError('E_YAML_FLOW', 'flow collections are not allowed')
     if len(token) >= 2 and token[0] == token[-1] == '"':
-        return bytes(token[1:-1], 'utf-8').decode('unicode_escape')
+        return _decode_double_quoted(token)
     if len(token) >= 2 and token[0] == token[-1] == "'":
         return token[1:-1].replace("''", "'")
     if token in _BOOL:

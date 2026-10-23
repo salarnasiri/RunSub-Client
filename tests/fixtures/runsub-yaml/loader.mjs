@@ -76,7 +76,8 @@ function stripComment(text) {
   return text.trimEnd();
 }
 
-function decodeUnicodeEscape(token) {
+// Must stay identical to _decode_double_quoted in runsub_client/yaml_profile.py (manifestSha parity).
+function decodeDoubleQuoted(token) {
   const body = token.slice(1, -1);
   let out = '';
   for (let i = 0; i < body.length; i++) {
@@ -96,15 +97,18 @@ function decodeUnicodeEscape(token) {
     else if (ch === 'b') out += '\b';
     else if (ch === 'f') out += '\f';
     else if (ch === '\\' || ch === "'" || ch === '"') out += ch;
-    else if (ch === 'x' && i + 2 <= body.length) {
-      out += String.fromCharCode(parseInt(body.slice(i + 1, i + 3), 16));
-      i += 2;
-    } else if (ch === 'u' && i + 4 <= body.length) {
-      out += String.fromCodePoint(parseInt(body.slice(i + 1, i + 5), 16));
-      i += 4;
-    } else if (ch === 'U' && i + 8 <= body.length) {
-      out += String.fromCodePoint(parseInt(body.slice(i + 1, i + 9), 16));
-      i += 8;
+    else if (ch === 'x' || ch === 'u' || ch === 'U') {
+      const width = ch === 'x' ? 2 : ch === 'u' ? 4 : 8;
+      const digits = body.slice(i + 1, i + 1 + width);
+      if (digits.length !== width || !/^[0-9a-fA-F]+$/.test(digits)) {
+        throw yamlProfileError('E_YAML_PARSE', `invalid \\${ch} escape`);
+      }
+      const point = parseInt(digits, 16);
+      if (point > 0x10ffff || (point >= 0xd800 && point <= 0xdfff)) {
+        throw yamlProfileError('E_YAML_PARSE', `invalid \\${ch} escape`);
+      }
+      out += String.fromCodePoint(point);
+      i += width;
     } else out += ch;
   }
   return out;
@@ -115,7 +119,7 @@ function parseScalarToken(token) {
     throw yamlProfileError('E_YAML_FLOW', 'flow collections are not allowed');
   }
   if (token.length >= 2 && token[0] === '"' && token[token.length - 1] === '"') {
-    return decodeUnicodeEscape(token);
+    return decodeDoubleQuoted(token);
   }
   if (token.length >= 2 && token[0] === "'" && token[token.length - 1] === "'") {
     return token.slice(1, -1).replace(/''/g, "'");
