@@ -76,7 +76,11 @@ def _scan_forbidden_keys(node, path: str):
 
 
 def _prompt_lines(text: str) -> int:
-    return len(text.splitlines()) or (1 if text else 0)
+    # Must match promptLines in loader.mjs: LF-separated, a final newline ends the last line.
+    lines = text.split('\n')
+    if lines[-1] == '':
+        lines.pop()
+    return len(lines)
 
 
 def find_config_path(root: Path) -> Path | None:

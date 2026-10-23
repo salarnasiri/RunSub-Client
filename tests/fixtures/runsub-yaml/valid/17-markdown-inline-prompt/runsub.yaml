@@ -1,0 +1,17 @@
+version: 1
+project:
+  name: "Café Example"
+  description: >
+    Folded first line
+    joins the second.
+
+    New paragraph.
+agents:
+  - id: weekly-post
+    kind: content
+    prompt: |
+      # Weekly post
+
+      Write about *new* arrivals & **featured** items.
+      ---
+      Keep it short.

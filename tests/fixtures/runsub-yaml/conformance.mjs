@@ -40,12 +40,12 @@ const mismatches = [];
 const validCases = listCaseDirs('valid');
 const invalidCases = listCaseDirs('invalid');
 
-if (validCases.length < 15) {
-  console.error(`valid corpus too small: ${validCases.length} (need >= 15)`);
+if (validCases.length < 16) {
+  console.error(`valid corpus too small: ${validCases.length} (need >= 16)`);
   process.exit(1);
 }
-if (invalidCases.length < 21) {
-  console.error(`invalid corpus too small: ${invalidCases.length} (need >= 21)`);
+if (invalidCases.length < 22) {
+  console.error(`invalid corpus too small: ${invalidCases.length} (need >= 22)`);
   process.exit(1);
 }
 

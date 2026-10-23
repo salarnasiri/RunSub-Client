@@ -1,0 +1,18 @@
+{
+  "agents": [
+    {
+      "id": "weekly-post",
+      "kind": "content",
+      "prompt": "# Weekly post\n\nWrite about *new* arrivals & **featured** items.\n---\nKeep it short.\n"
+    }
+  ],
+  "findings": [],
+  "manifestSha": "313f15df096c4f232001c36aa21cc50a75764ab7a7a02a922c74516058e278ce",
+  "project": {
+    "description": "Folded first line joins the second.\nNew paragraph.\n",
+    "name": "Café Example"
+  },
+  "services": [],
+  "version": 1,
+  "workflows": []
+}

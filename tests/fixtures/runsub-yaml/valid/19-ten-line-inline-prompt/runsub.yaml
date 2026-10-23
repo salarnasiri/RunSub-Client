@@ -1,0 +1,29 @@
+version: 1
+agents:
+  - id: ten-lines
+    kind: content
+    prompt: |
+      Line 1 of the prompt.
+      Line 2 of the prompt.
+      Line 3 of the prompt.
+      Line 4 of the prompt.
+      Line 5 of the prompt.
+      Line 6 of the prompt.
+      Line 7 of the prompt.
+      Line 8 of the prompt.
+      Line 9 of the prompt.
+      Line 10 of the prompt.
+  - id: eleven-lines
+    kind: content
+    prompt: |
+      Line 1 of the prompt.
+      Line 2 of the prompt.
+      Line 3 of the prompt.
+      Line 4 of the prompt.
+      Line 5 of the prompt.
+      Line 6 of the prompt.
+      Line 7 of the prompt.
+      Line 8 of the prompt.
+      Line 9 of the prompt.
+      Line 10 of the prompt.
+      Line 11 of the prompt.

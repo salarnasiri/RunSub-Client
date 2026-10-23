@@ -1,0 +1,12 @@
+{
+  "agents": [],
+  "findings": [],
+  "manifestSha": "2fc22dabe2973bc8cef9ce81f250d9b83b30a926946c76f85ed8d4aac32e73c9",
+  "project": {
+    "description": "Last block keeps its trailing blank line.\n\n",
+    "name": "Keep Chomp"
+  },
+  "services": [],
+  "version": 1,
+  "workflows": []
+}
