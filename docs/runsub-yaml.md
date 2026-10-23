@@ -23,8 +23,24 @@ Client and website both load definition from that yaml once git-connect exists.
 
 The client library loads and validates `runsub.yaml` via `runsub_client.project_config`
 (zero-dependency YAML profile). Conformance fixtures live under
-`tests/fixtures/runsub-yaml/` (Python + Node). Applying yaml into local schedules and
-git-connect on the website are later phases.
+`tests/fixtures/runsub-yaml/` (Python + Node).
+
+Read-only CLI (Y2):
+
+```bash
+runsub-client manifest check --repo /path/to/checkout [--services /path/to/services.json]
+runsub-client manifest show --repo /path/to/checkout [--prompts]
+```
+
+`check` exits non-zero with a stable `E_*` code on invalid yaml. `show` omits prompt
+bodies unless `--prompts` is passed. Service id mismatches vs host `services.json` are
+reported as `declared_not_defined` / `defined_not_declared` (images/commands stay in
+`services.json` only).
+
+Apply (Y3): the worker and sync loops load local `runsub.yaml` and write workflows /
+schedules under the `repo/*` SQLite namespace (beside `cloud/*` and CLI ids). Invalid yaml
+keeps the last-good applied rows and reports `manifest_invalid`. Sync posts
+`manifestSha` + counts to `POST /api/runner/manifest`.
 
 ## Further reading
 

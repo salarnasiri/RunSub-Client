@@ -43,6 +43,18 @@ class InstallTests(unittest.TestCase):
             config=json.loads((root/'client.json').read_text())
             self.assertEqual(config['project_repositories'],{config['project_id']:'/project'})
 
+    def test_worker_reads_services_json_for_manifest_alignment(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp)/'installation';repo=Path(tmp)/'repository';repo.mkdir()
+            services=Path(tmp)/'services.json';services.write_text(json.dumps({'services':[]}))
+            args=self._install_args(repo,root,'--standalone','--services',str(services))
+            with patch.object(sys,'argv',args),patch.object(installer,'preflight'),patch.object(installer,'run'),patch.object(installer.subprocess,'check_output',return_value='sha256:'+'c'*64),patch.object(installer.subprocess,'Popen',return_value=Archive()):
+                installer.main()
+            stack=json.loads((root/'compose.json').read_text())
+            mount=str(root/'services.json')+':/config/services.json:ro'
+            self.assertIn(mount,stack['services']['worker']['volumes'])
+            self.assertIn(str(repo)+':/project:ro',stack['services']['worker']['volumes'])
+
     def test_standalone_omits_sync_and_secrets(self):
         with tempfile.TemporaryDirectory() as tmp:
             root=Path(tmp)/'installation';repo=Path(tmp)/'repository';repo.mkdir()

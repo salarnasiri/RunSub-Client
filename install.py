@@ -99,6 +99,7 @@ def main():
         (root/'services.json').write_text(json.dumps(definitions,indent=2))
         config['service_config']='/config/services.json'
         (root/'client.json').write_text(json.dumps(config,indent=2))
+        services['worker']['volumes']=services['worker']['volumes']+[str(root/'services.json')+':/config/services.json:ro']
         services['services']={**common,'command':['services'],'environment':{'DOCKER_HOST':'tcp://engine:2375'},'networks':['engine'],'volumes':common['volumes']+[str(root/'services.json')+':/config/services.json:ro',str(repository)+':/project'+('' if args.writable_project else ':ro')]}
         if definitions.get('allow_egress'):
             services['engine']['networks'].append('workload-egress')

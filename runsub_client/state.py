@@ -115,14 +115,22 @@ class State:
             db.execute('INSERT INTO control_revision VALUES(1,?) ON CONFLICT(id) DO UPDATE SET revision=excluded.revision', (envelope['revision'],))
         return True
 
+    @staticmethod
+    def _reject_reserved_id(identity, label='workflow'):
+        if not isinstance(identity, str):
+            raise ValueError('Invalid %s identity' % label)
+        if identity.startswith('cloud/') or identity.startswith('repo/'):
+            raise ValueError('Reserved %s namespace' % label)
+
     def configure(self, workflow_id, definition):
-        if workflow_id.startswith('cloud/'):
-            raise ValueError('Cloud workflow IDs are reserved')
+        self._reject_reserved_id(workflow_id)
         definition = self.workflow(definition)
         with self.db() as db:
             db.execute('INSERT INTO workflows VALUES(?,?,1) ON CONFLICT(id) DO UPDATE SET definition=excluded.definition,revision=revision+1', (workflow_id, definition))
 
     def schedule(self, schedule_id, workflow_id, interval_seconds, now=None):
+        self._reject_reserved_id(schedule_id, 'schedule')
+        self._reject_reserved_id(workflow_id)
         if type(interval_seconds) is not int or not 60 <= interval_seconds <= 31536000:
             raise ValueError('Schedule interval must be 60 seconds to one year')
         with self.db() as db:
@@ -130,6 +138,8 @@ class State:
                        (schedule_id, workflow_id, interval_seconds, time.time() if now is None else now))
 
     def cron(self, schedule_id, workflow_id, expression, timezone='UTC', missed='once', concurrency='forbid', now=None):
+        self._reject_reserved_id(schedule_id, 'schedule')
+        self._reject_reserved_id(workflow_id)
         from .cron import Cron
         Cron(expression,timezone)
         if missed not in {'skip','once','all'} or concurrency not in {'forbid','allow'}:raise ValueError('Invalid cron policy')
