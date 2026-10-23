@@ -73,6 +73,13 @@ This client repo includes **examples only** (not loaded by `install.sh`):
 
 Owners write those files in their app repo, connect git in RunSub, and separately connect a server/environment on the website. Secrets and host credentials never belong in yaml. Full contract: product doc `runsub-yaml-contract.md` (schema sketch and prompt rules).
 
+`runsub.yaml` is the source of truth after git connect — not Compose discovery. Services
+in yaml are **names/roles** only; image digests, mounts, and env values stay host-local
+(for example `services.json`). The client library loads and validates the contract shape
+via `runsub_client.project_config` (requires PyYAML: `pip install '.[yaml]'`) and refuses
+to load `*.example.yaml`. An optional offline `compose_import` helper can report digest
+gaps without reading env values; it does not discover projects.
+
 ## Website control
 
 Use **Connections → Manage automation** to configure an agent and recurring interval.
@@ -216,11 +223,11 @@ implemented and is not silently emulated.
 
 This initial release does not yet provide one-time enrollment-token exchange, signed
 bootstrap releases, a generic service/config editor on the website, Compose parity
-import, or automatic multi-architecture image publishing. The installer uses the
-client-approved native architecture images. Existing application schedulers/queues
-remain inside their own containers. A live staging acceptance test is required before
-moving an existing workload; its deployment scripts and application behavior must not
-be changed automatically by this runtime.
+import, automatic apply of yaml into local schedules, or automatic multi-architecture
+image publishing. The installer uses the client-approved native architecture images.
+Existing application schedulers/queues remain inside their own containers. A live
+staging acceptance test is required before moving an existing workload; its deployment
+scripts and application behavior must not be changed automatically by this runtime.
 
 The executor still accepts a legacy `hosted_content` environment type for older plan
 compatibility. It is deprecated: new installations use `client` only. There is no

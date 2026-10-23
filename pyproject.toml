@@ -6,6 +6,8 @@ name = "runsub-client"
 version = "0.2.0"
 requires-python = ">=3.11"
 dependencies = []
+[project.optional-dependencies]
+yaml = ["pyyaml>=6"]
 [project.scripts]
 runsub-client = "runsub_client.daemon:main"
 
