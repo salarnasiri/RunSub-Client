@@ -1,0 +1,37 @@
+{
+  "agents": [
+    {
+      "id": "audit",
+      "kind": "maintenance",
+      "prompt": "x\n"
+    }
+  ],
+  "findings": [
+    {
+      "message": "maintenance agent prompt is display-only in v1",
+      "path": "agents.audit.prompt",
+      "severity": "warning"
+    }
+  ],
+  "manifestSha": "e47168092e37a6969c4f68b591e17e23334e2c2ea6e954cbbc45c5d7a3e1269e",
+  "project": null,
+  "services": [],
+  "version": 1,
+  "workflows": [
+    {
+      "id": "job",
+      "schedule": {
+        "concurrency": "forbid",
+        "cron": "5 4 * * 0",
+        "enabled": false,
+        "missed": "skip",
+        "timezone": "UTC"
+      },
+      "steps": [
+        {
+          "agent": "audit"
+        }
+      ]
+    }
+  ]
+}

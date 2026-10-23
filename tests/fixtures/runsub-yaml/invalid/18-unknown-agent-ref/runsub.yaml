@@ -1,0 +1,10 @@
+version: 1
+agents:
+  - id: a
+    kind: maintenance
+    prompt: |
+      x
+workflows:
+  - id: w
+    steps:
+      - agent: missing

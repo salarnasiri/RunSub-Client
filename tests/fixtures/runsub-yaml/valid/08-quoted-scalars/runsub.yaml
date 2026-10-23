@@ -1,0 +1,8 @@
+version: 1
+project:
+  name: "Quoted Name"
+  slug: quoted-name
+agents:
+  - id: content-one
+    kind: content
+    prompt: "Short content prompt."

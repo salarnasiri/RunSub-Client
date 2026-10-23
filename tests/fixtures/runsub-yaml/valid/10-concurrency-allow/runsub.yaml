@@ -1,0 +1,13 @@
+version: 1
+agents:
+  - id: audit
+    kind: maintenance
+    prompt: |
+      x
+workflows:
+  - id: job
+    steps:
+      - agent: audit
+    schedule:
+      cron: "0 * * * *"
+      concurrency: allow

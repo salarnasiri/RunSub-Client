@@ -1,0 +1,16 @@
+{
+  "agents": [],
+  "findings": [],
+  "manifestSha": "b51e014e32c300bdbda03eab3dd1affddc8933e673c14b292be31cadc5498e48",
+  "project": {
+    "name": "Minimal"
+  },
+  "services": [
+    {
+      "id": "web",
+      "role": "http"
+    }
+  ],
+  "version": 1,
+  "workflows": []
+}

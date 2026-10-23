@@ -1,0 +1,46 @@
+{
+  "agents": [
+    {
+      "id": "repo-audit",
+      "kind": "maintenance",
+      "prompt": "Scan syntax.\n"
+    },
+    {
+      "id": "weekly-content",
+      "kind": "content",
+      "prompt": "# Weekly\n\nOutline the post.\n",
+      "prompt_file": "runsub.d/weekly.md"
+    }
+  ],
+  "findings": [
+    {
+      "message": "maintenance agent prompt is display-only in v1",
+      "path": "agents.repo-audit.prompt",
+      "severity": "warning"
+    }
+  ],
+  "manifestSha": "7d6ddac4fd29ae776ec5a0816b48742dce53dbb5de66ea7288d88184b9f53ded",
+  "project": null,
+  "services": [],
+  "version": 1,
+  "workflows": [
+    {
+      "id": "nightly",
+      "schedule": null,
+      "steps": [
+        {
+          "agent": "repo-audit"
+        }
+      ]
+    },
+    {
+      "id": "monday",
+      "schedule": null,
+      "steps": [
+        {
+          "agent": "weekly-content"
+        }
+      ]
+    }
+  ]
+}

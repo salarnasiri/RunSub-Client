@@ -1,0 +1,14 @@
+version: 1
+agents:
+  - id: a
+    kind: maintenance
+    prompt: |
+      a
+  - id: b
+    kind: content
+    prompt: "topic b"
+workflows:
+  - id: pipe
+    steps:
+      - agent: a
+      - agent: b

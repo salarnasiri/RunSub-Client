@@ -1,0 +1,6 @@
+version: 1
+project:
+  name: Minimal
+services:
+  - id: web
+    role: http

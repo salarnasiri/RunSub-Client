@@ -1,0 +1,17 @@
+{
+  "agents": [],
+  "findings": [],
+  "manifestSha": "0b71c5eb18dcf162f5d0633525c9617a33c60f90247cfbdbf0a5da0a3e811dfe",
+  "project": {
+    "description": "One line continued.\n",
+    "name": "Folded"
+  },
+  "services": [
+    {
+      "id": "api",
+      "role": "http"
+    }
+  ],
+  "version": 1,
+  "workflows": []
+}

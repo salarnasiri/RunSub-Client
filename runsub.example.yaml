@@ -15,6 +15,7 @@ project:
 
 agents:
   # Short inline prompt (≤ ~10 lines) — OK in yaml.
+  # maintenance prompts are display-only in v1 (not sent as job topics).
   - id: repo-audit
     kind: maintenance
     prompt: |

@@ -1,0 +1,5 @@
+version: 1
+agents:
+  - id: a
+    kind: content
+    prompt_file: other/x.md

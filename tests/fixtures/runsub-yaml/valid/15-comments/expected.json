@@ -1,0 +1,15 @@
+{
+  "agents": [],
+  "findings": [],
+  "manifestSha": "d14291ae5e42e05b7c6a234e78c4ecf444a4786357653af3bd87d1749e5c2d7e",
+  "project": {
+    "name": "Commented"
+  },
+  "services": [
+    {
+      "id": "web"
+    }
+  ],
+  "version": 1,
+  "workflows": []
+}

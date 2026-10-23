@@ -1,0 +1,14 @@
+{
+  "agents": [],
+  "findings": [],
+  "manifestSha": "6cecf7ed251bf1528644db2b7a058513ef4be66c6331791458c0210051f7096b",
+  "project": null,
+  "services": [
+    {
+      "id": "db",
+      "role": "data"
+    }
+  ],
+  "version": 1,
+  "workflows": []
+}
