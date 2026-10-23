@@ -3,6 +3,12 @@ import tempfile
 import unittest
 from pathlib import Path
 
+try:
+    import yaml  # noqa: F401
+    HAS_YAML = True
+except ImportError:
+    HAS_YAML = False
+
 from runsub_client.compose_bootstrap import init_from_compose
 
 
@@ -17,6 +23,7 @@ services:
 """
 
 
+@unittest.skipUnless(HAS_YAML, 'PyYAML optional dev dependency not installed')
 class ComposeBootstrapTests(unittest.TestCase):
     def test_draft_without_out_is_read_only(self):
         with tempfile.TemporaryDirectory() as tmp:
