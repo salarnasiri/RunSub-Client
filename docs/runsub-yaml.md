@@ -403,7 +403,7 @@ The website never sends yaml or prompts to runners. The client always reads yaml
 
 ## 11. How the client applies yaml
 
-The client (worker and sync loops) reads `runsub.yaml` from the project checkout mounted read-only at `/project` inside the stack (or `--repo PATH` for the CLI). It never pulls git; the owner controls the checkout, so the host applies whatever is checked out.
+The client **worker** reads `runsub.yaml` from the project checkout mounted read-only at `/project` inside the stack (or `--repo PATH` for the CLI) and applies it to the local SQLite state. The **sync** process has no repository mount; it only reports the applied result from the shared state. The client never pulls git; the owner controls the checkout, so the host applies whatever is checked out.
 
 | Behaviour | Detail |
 |-----------|--------|
@@ -415,7 +415,7 @@ The client (worker and sync loops) reads `runsub.yaml` from the project checkout
 | **Yaml deleted** | All `repo/*` schedules disabled; status `absent`. |
 | **Invalid yaml** | The **last-good** applied rows keep running unchanged; status `manifest_invalid` with `errorCode`. Fix and push; the next fingerprint change re-applies. |
 | **Services** | Only cross-checked (§7). Supervision is unchanged. |
-| **Report** | Sync posts `POST /api/runner/manifest` with `{manifestSha, version, workflows, schedules, services, status, warnings[], errorCode?}` — hex, integers, enums, and ≤ 20 short warnings only. No prompt text, no paths. |
+| **Report** | Sync reads the applied status from SQLite and posts `POST /api/runner/manifest` with `{manifestSha, version, workflows, schedules, services, status, warnings[], errorCode?}` — hex, integers, enums, and ≤ 20 short warnings only. No prompt text, no paths. |
 | **Offline** | Works the same with `--standalone` or with the website unreachable. Losing git connect or revoking a token never stops local schedules. |
 
 Manual run of an unscheduled workflow on the host: `docker compose -f <install-dir>/compose.json run --rm worker run repo/<workflow-id>`.
