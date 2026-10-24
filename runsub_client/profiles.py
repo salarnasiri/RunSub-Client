@@ -28,6 +28,10 @@ SERVICE_KEYS = {'name', 'profile', 'image', 'command', 'env', 'env_files', 'volu
 DURATION = re.compile(r'^[1-9][0-9]{0,3}[sm]$')
 HEALTH_KEYS = {'command', 'interval', 'timeout', 'retries', 'start_period'}
 STATE_PATHS = {'/', '/etc', '/proc', '/sys', '/dev', '/boot', '/root'}
+# Phase 0 wrap: observe an external Compose project without granting workload docker.sock.
+WRAP_KEYS = {'compose_project', 'name_prefix', 'docker_host', 'mutate'}
+COMPOSE_PROJECT = re.compile(r'^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,62}$')
+DOCKER_HOST_URI = re.compile(r'^(unix|tcp|fd|npipe|ssh)://.+$')
 
 
 def _path(value, label):
@@ -201,11 +205,35 @@ def service_command(service, project_id, project_root, base=None, process_env=No
     return args, values
 
 
+def validate_wrap(wrap):
+    """Normalise optional top-level wrap observe config, or raise ValueError."""
+    if wrap is None:
+        return None
+    if not isinstance(wrap, dict) or set(wrap) - WRAP_KEYS:
+        raise ValueError('Invalid wrap keys')
+    project = wrap.get('compose_project')
+    prefix = wrap.get('name_prefix')
+    if project is not None and (not isinstance(project, str) or not COMPOSE_PROJECT.fullmatch(project)):
+        raise ValueError('Invalid wrap compose_project')
+    if prefix is not None and (not isinstance(prefix, str) or not re.fullmatch(r'[a-zA-Z0-9][a-zA-Z0-9_.-]{0,62}-?', prefix)):
+        raise ValueError('Invalid wrap name_prefix')
+    if not project and not prefix:
+        raise ValueError('wrap requires compose_project or name_prefix')
+    host = wrap.get('docker_host')
+    if host is not None and (not isinstance(host, str) or not DOCKER_HOST_URI.fullmatch(host)):
+        raise ValueError('Invalid wrap docker_host')
+    mutate = wrap.get('mutate', False)
+    if type(mutate) is not bool:
+        raise ValueError('Invalid wrap mutate flag')
+    return {'compose_project': project, 'name_prefix': prefix, 'docker_host': host, 'mutate': mutate}
+
+
 def validate_services(config):
     project_id = str(uuid.UUID(config['project_id']))
     project_root = config.get('project_root','/project')
     if config.get('allow_docker_socket'):
         raise ValueError('Docker socket access is not allowed for project services')
+    validate_wrap(config.get('wrap'))
     services=config.get('services',[])
     if not isinstance(services,list) or len(services)>100:raise ValueError('Invalid service list')
     for service in services:
