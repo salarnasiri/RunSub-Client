@@ -207,6 +207,47 @@ docker compose -f /srv/runsub/your-project/compose.json run --rm services servic
 docker compose -f /srv/runsub/your-project/compose.json run --rm services service deploy web
 ```
 
+### Observing an existing Compose stack (wrap)
+
+When long-lived workloads already run under host Docker Compose (not inside the
+project DinD engine), Phase 0 **wrap** mode reports their health without starting,
+stopping, or removing those containers.
+
+Add a top-level `wrap` object to the install `services.json`:
+
+```json
+{
+  "wrap": {
+    "compose_project": "myapp",
+    "docker_host": "unix:///run/host-docker.sock"
+  },
+  "services": [
+    {"name": "web", "profile": "service", "image": "…@sha256:…", "network": "internal", "enabled": false}
+  ]
+}
+```
+
+| Field | Meaning |
+|-------|---------|
+| `compose_project` | Match containers labelled `com.docker.compose.project=<value>`; service id comes from `com.docker.compose.service` |
+| `name_prefix` | Alternative to `compose_project`: map declared `name` → container `{prefix}{name}` (or Compose `{prefix}{name}-N`) |
+| `docker_host` | Optional Docker host used **only** for observe (`docker ps` / `inspect`). Mutate path keeps process `DOCKER_HOST` (DinD) |
+| `mutate` | Default `false`: reconcile writes `service_status` only and refuses create/stop/rm of wrap containers |
+
+You may set `RUNSUB_OBSERVE_DOCKER_HOST` on the **services** supervisor container instead of
+`wrap.docker_host` (same URI rules: `unix://`, `tcp://`, …). Keep the supervisor’s
+`DOCKER_HOST=tcp://engine:2375` so create/stop/deploy still target DinD only.
+
+Do **not** set `docker_socket: true` or `allow_docker_socket` on workloads — those remain
+hard failures. If the observe URI is a host socket, bind it into the services container
+at a non-default path (for example `/run/host-docker.sock:ro`) and point
+`RUNSUB_OBSERVE_DOCKER_HOST` / `wrap.docker_host` there. A Docker socket always grants
+full API access; safety comes from wrap’s status-only reconcile (`mutate: false`) and
+from never pointing mutate `DOCKER_HOST` at the host engine.
+
+Keep declared services `enabled: false` while wrapping a live host stack so the
+supervisor does not create DinD twins.
+
 Service status reports contain only names and enum status/health. Cloud start/stop
 requests change only local service overrides; the cloud cannot upload commands, images,
 paths or secrets. Desired-state snapshots are authenticated with an environment-bound
