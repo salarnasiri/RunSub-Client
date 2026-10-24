@@ -12,6 +12,14 @@ import time
 from . import profiles
 
 CLIENT_ENV={'PATH','HOME','DOCKER_HOST','DOCKER_CONFIG','XDG_RUNTIME_DIR'}
+# Proxy/routing vars must not ride on the docker CLI process env: with DOCKER_HOST=tcp://…
+# Go's HTTP transport can honor them and redirect mutate traffic off the project engine.
+PROXY_ENV={
+    'HTTP_PROXY','HTTPS_PROXY','ALL_PROXY','NO_PROXY',
+    'http_proxy','https_proxy','all_proxy','no_proxy',
+}
+# Keys that affect CLI routing/transport; workload values go to the container via --env NAME=value.
+CLI_ROUTING_ENV=CLIENT_ENV|PROXY_ENV
 FORBIDDEN_ENV={'RUNSUB_RUNNER_TOKEN','RUNSUB_ENVIRONMENT_TOKEN'}
 COMPOSE_PROJECT_LABEL='com.docker.compose.project'
 COMPOSE_SERVICE_LABEL='com.docker.compose.service'
@@ -64,16 +72,16 @@ class Supervisor:
         at=args.index('--network')
         args[at:at]=['--label','runsub.fingerprint='+fingerprint]
         # Workload env is copied into the docker CLI process so bare `--env NAME` works,
-        # but CLIENT_ENV keys (especially DOCKER_HOST) must never redirect the CLI away
+        # but CLI routing keys (DOCKER_HOST, HTTP_PROXY, …) must never redirect the CLI away
         # from the project engine. Container values for those keys use `--env NAME=value`.
         client=self._client_env(for_observe=False)
         environment=dict(client)
         for key,value in values.items():
-            if key in CLIENT_ENV:
+            if key in CLI_ROUTING_ENV:
                 self._env_flag_set(args,key,value)
             else:
                 environment[key]=value
-        return args,environment,fingerprint
+        return args,self._pin_mutate_env(environment),fingerprint
 
     @staticmethod
     def _env_flag_set(args,key,value):
@@ -90,30 +98,37 @@ class Supervisor:
         args+=['--env',key+'='+value]
 
     def _client_env(self,for_observe=False):
-        """Docker client env for inspect/ps. Observe host never bleeds into mutate calls."""
+        """Docker client env for inspect/ps/mutate. Never carries proxy or observe-host overrides."""
         environment={key:value for key,value in self.environment.items() if key in CLIENT_ENV}
+        # Process-level proxies must not ride along either (subprocess env replaces os.environ).
         if for_observe and self.observe_docker_host:
             environment=dict(environment)
             environment['DOCKER_HOST']=self.observe_docker_host
         return environment
 
-    def _mutate(self,args):
-        """Project-engine mutations only. Never redirects to observe docker_host."""
-        if not args or args[0]!='docker':
-            raise ValueError('Mutations must use the docker CLI')
-        # Observe host is intentionally omitted from mutate env.
-        return self.run(args,self._client_env(for_observe=False))
-
-    def _run_create(self,args,environment):
-        """docker run for a project service: pin mutate client routing after workload env merge."""
-        pinned=dict(environment)
+    def _pin_mutate_env(self,environment):
+        """Keep DinD DOCKER_HOST; drop every proxy/routing key from the CLI process env."""
+        pinned={key:value for key,value in environment.items() if key not in PROXY_ENV}
         client=self._client_env(for_observe=False)
         for key in CLIENT_ENV:
             if key in client:
                 pinned[key]=client[key]
             else:
                 pinned.pop(key,None)
-        return self.run(args,pinned)
+        for key in PROXY_ENV:
+            pinned.pop(key,None)
+        return pinned
+
+    def _mutate(self,args):
+        """Project-engine mutations only. Never redirects to observe docker_host."""
+        if not args or args[0]!='docker':
+            raise ValueError('Mutations must use the docker CLI')
+        # Observe host and proxies are intentionally omitted from mutate env.
+        return self.run(args,self._pin_mutate_env(self._client_env(for_observe=False)))
+
+    def _run_create(self,args,environment):
+        """docker run for a project service: pin mutate client routing after workload env merge."""
+        return self.run(args,self._pin_mutate_env(environment))
 
     def _inspect_states(self,names,for_observe=False):
         if not names:return []

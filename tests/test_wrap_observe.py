@@ -272,6 +272,84 @@ class WrapObserveTests(unittest.TestCase):
         self.assertTrue(observe_hosts)
         self.assertTrue(all(host == observe for host in observe_hosts))
 
+    def _assert_no_proxy_on_mutate(self, *, svc, process_env, proxy_key, proxy_value):
+        dind = process_env['DOCKER_HOST']
+        recorded = []
+
+        def run(argv, env=None):
+            recorded.append((list(argv), dict(env or {})))
+            if argv[:3] == ['docker', 'image', 'inspect']:
+                return ok(b'')
+            if argv[:3] == ['docker', 'network', 'inspect']:
+                return ok(json.dumps([{'Labels': {'runsub.project': P}}]).encode())
+            if argv[:2] == ['docker', 'ps']:
+                return ok(b'')
+            return ok(b'')
+
+        s = self._supervisor(
+            {'compose_project': 'demo', 'mutate': True},
+            run,
+            process_env=process_env,
+            services=[svc],
+        )
+        args, environment, _ = s.command(svc)
+        self.assertEqual(environment.get('DOCKER_HOST'), dind)
+        self.assertNotIn(proxy_key, environment)
+        self.assertNotIn(proxy_key.lower(), environment)
+        self.assertNotIn(proxy_key.upper(), {k for k in environment if k.lower() == proxy_key.lower()})
+        # Container still receives the declared proxy via explicit --env.
+        self.assertTrue(
+            any(item == proxy_key + '=' + proxy_value or item.endswith('=' + proxy_value) and item.startswith(proxy_key + '=')
+                for item in args),
+            msg='expected --env %s=%s in %r' % (proxy_key, proxy_value, args),
+        )
+        for key in ('HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY', 'NO_PROXY',
+                    'http_proxy', 'https_proxy', 'all_proxy', 'no_proxy'):
+            self.assertNotIn(key, environment)
+
+        s.health_ready = lambda *a, **k: True
+        self.assertTrue(s.start(svc))
+        s.network_and_volumes()
+        self.assertTrue(s.stop('web'))
+
+        for argv, env in recorded:
+            if len(argv) < 2 or argv[1] not in {'run', 'network', 'volume', 'image', 'stop', 'rm', 'start', 'restart'}:
+                continue
+            self.assertEqual(env.get('DOCKER_HOST'), dind, msg=argv)
+            for key in ('HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY', 'NO_PROXY',
+                        'http_proxy', 'https_proxy', 'all_proxy', 'no_proxy'):
+                self.assertNotIn(key, env, msg='%s present on mutate %s' % (key, argv[1]))
+
+    def test_workload_http_proxy_env_cannot_redirect_mutate_cli(self):
+        """P1 re-judge: inline env HTTP_PROXY must not ride on docker CLI transport."""
+        dind = 'tcp://engine:2375'
+        proxy = 'http://127.0.0.1:2376'
+        process_env = {
+            'DOCKER_HOST': dind,
+            'RUNSUB_OBSERVE_DOCKER_HOST': 'unix:///run/host-docker.sock',
+            'PATH': '/usr/bin',
+            'HOME': self.root.as_posix(),
+        }
+        svc = service(enabled=True, env={'HTTP_PROXY': proxy, 'https_proxy': proxy, 'APP': '1'})
+        self._assert_no_proxy_on_mutate(svc=svc, process_env=process_env, proxy_key='HTTP_PROXY', proxy_value=proxy)
+
+    def test_workload_http_proxy_env_file_cannot_redirect_mutate_cli(self):
+        """P1 re-judge: env_files proxy settings must not ride on docker CLI transport."""
+        dind = 'tcp://engine:2375'
+        proxy = 'http://observe-proxy.example:3128'
+        env_path = self.root / 'svc.env'
+        env_path.write_text(
+            'HTTP_PROXY=%s\nHTTPS_PROXY=%s\nALL_PROXY=%s\nNO_PROXY=localhost\nAPP=from-file\n' % (proxy, proxy, proxy),
+            encoding='utf-8',
+        )
+        process_env = {
+            'DOCKER_HOST': dind,
+            'PATH': '/usr/bin',
+            'HOME': self.root.as_posix(),
+        }
+        svc = service(enabled=True, env_files=[str(env_path)])
+        self._assert_no_proxy_on_mutate(svc=svc, process_env=process_env, proxy_key='HTTP_PROXY', proxy_value=proxy)
+
 
 if __name__ == '__main__':
     unittest.main()
