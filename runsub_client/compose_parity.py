@@ -81,14 +81,32 @@ def scrub_secrets(value, secret_values):
     return result
 
 
-def scrub_tree(obj, secret_values):
-    """Recursively scrub decoded string leaves (avoids missing JSON-escaped secrets)."""
+# Schema / finding fields whose values are enums or structural ids — never substring-scrubbed.
+# (A secret literal equal to ``blocker`` / ``internal`` must not rewrite severity or network.)
+SCRUB_SKIP_KEYS = frozenset({
+    'severity', 'network', 'profile', 'restart', 'type', 'project_id',
+})
+
+
+def scrub_tree(obj, secret_values, *, skip_keys=None):
+    """Recursively scrub decoded string leaves (avoids missing JSON-escaped secrets).
+
+    Keys in ``skip_keys`` (default ``SCRUB_SKIP_KEYS``) are copied through unchanged so
+    schema enums cannot be corrupted by an unlucky secret value.
+    """
+    protected = SCRUB_SKIP_KEYS if skip_keys is None else skip_keys
     if isinstance(obj, str):
         return scrub_secrets(obj, secret_values)
     if isinstance(obj, list):
-        return [scrub_tree(item, secret_values) for item in obj]
+        return [scrub_tree(item, secret_values, skip_keys=protected) for item in obj]
     if isinstance(obj, dict):
-        return {key: scrub_tree(value, secret_values) for key, value in obj.items()}
+        out = {}
+        for key, value in obj.items():
+            if key in protected:
+                out[key] = value
+            else:
+                out[key] = scrub_tree(value, secret_values, skip_keys=protected)
+        return out
     return obj
 
 
@@ -106,6 +124,31 @@ def scrub_gap_value(value, secret_values):
 def gap_repr(value, secret_values):
     """Safe ``%r`` for gap/blocker text: redact first so ``\\\\`` escapes cannot leak."""
     return repr(scrub_gap_value(value, secret_values))
+
+
+def coerce_sequence(value, report, service, label):
+    """Normalize Compose sequence fields to a list; scalars that are not str/dict → blocker."""
+    if value is None:
+        return []
+    if isinstance(value, bool) or isinstance(value, (int, float)):
+        report.add(
+            service,
+            'blocker',
+            '%s must be a string, mapping, or list (got %s)'
+            % (label, gap_repr(value, report.secret_values)),
+        )
+        return []
+    if isinstance(value, (str, dict)):
+        return [value]
+    if isinstance(value, (list, tuple)):
+        return list(value)
+    report.add(
+        service,
+        'blocker',
+        '%s must be a string, mapping, or list (got %s)'
+        % (label, gap_repr(type(value).__name__, report.secret_values)),
+    )
+    return []
 
 
 def is_secret_env_path(path) -> bool:
@@ -632,8 +675,10 @@ def translate_volume(name, item, entry, ctx, report, expand):
         resolved = Path(os.path.normpath(str(path)))
         project_root = ctx['project_dir'].resolve()
         try:
-            under_project = resolved.resolve().is_relative_to(project_root)
+            fully_resolved = resolved.resolve()
+            under_project = fully_resolved.is_relative_to(project_root)
         except FileNotFoundError:
+            fully_resolved = resolved
             under_project = str(resolved).startswith(str(project_root))
         if not under_project:
             report.add(
@@ -643,9 +688,19 @@ def translate_volume(name, item, entry, ctx, report, expand):
                 % gap_repr(source, report.secret_values),
             )
             return
+        src = str(fully_resolved) if resolved.exists() else str(resolved)
+        # Re-check after symlink resolution (e.g. alias.sock → docker.sock).
+        if is_docker_socket_path(src) or is_docker_socket_path(Path(src).name):
+            entry['_socket'] = True
+            report.add(
+                name,
+                'blocker',
+                'Docker socket mounts are rejected (Phase 3 deploy primitive; not emitted)',
+            )
+            return
         entry['volumes'].append({
             'type': 'bind',
-            'src': str(resolved.resolve()) if resolved.exists() else str(resolved),
+            'src': src,
             'dst': target,
             'readonly': readonly,
         })
@@ -692,8 +747,21 @@ def translate_service(name, spec, ctx, report):
     unknown = sorted(set(spec) - HANDLED)
     for key in unknown:
         report.add(name, 'blocker', 'compose key not supported by RunSub: ' + key)
-    if spec.get('profiles'):
-        report.add(name, 'note', 'skipped: only starts under compose profile(s) %s' % ', '.join(spec['profiles']))
+    if spec.get('profiles') is not None:
+        profs = spec.get('profiles')
+        if not isinstance(profs, (list, tuple)):
+            report.add(
+                name,
+                'blocker',
+                'profiles must be a list (got %s)' % gap_repr(profs, report.secret_values),
+            )
+            return None
+        report.add(
+            name,
+            'note',
+            'skipped: only starts under compose profile(s) %s'
+            % ', '.join(text(item) for item in profs),
+        )
         return None
 
     def expand(value, label, strict=True):
@@ -794,8 +862,7 @@ def translate_service(name, spec, ctx, report):
         if seconds:
             entry['stop_timeout'] = int(seconds[:-1]) * (60 if seconds.endswith('m') else 1)
 
-    env_files = spec.get('env_file', [])
-    env_files = [env_files] if isinstance(env_files, (str, dict)) else list(env_files or [])
+    env_files = coerce_sequence(spec.get('env_file'), report, name, 'env_file')
     entry['env_files'] = []
     for item in env_files:
         if isinstance(item, dict):
@@ -866,19 +933,21 @@ def translate_service(name, spec, ctx, report):
             ctx['referenced'].setdefault(match.group(1), set()).add((name, match.group(2)))
 
     entry['volumes'] = []
-    for item in spec.get('volumes', []) or []:
+    for item in coerce_sequence(spec.get('volumes'), report, name, 'volumes'):
         translate_volume(name, item, entry, ctx, report, expand)
 
-    networks = spec.get('networks') or ['default']
-    if isinstance(networks, dict):
-        networks = list(networks)
+    raw_networks = spec.get('networks')
+    if raw_networks is None:
+        networks = ['default']
+    elif isinstance(raw_networks, dict):
+        networks = list(raw_networks)
     else:
-        networks = list(networks)
+        networks = coerce_sequence(raw_networks, report, name, 'networks') or ['default']
     if len(networks) > 1:
         report.add(name, 'blocker', 'multiple networks (%s) are not supported' % ', '.join(map(str, networks)))
     entry['network'] = _map_network(networks[0] if networks else 'default', ctx['compose_networks'], report, name)
 
-    raw_ports = spec.get('ports', []) or []
+    raw_ports = coerce_sequence(spec.get('ports'), report, name, 'ports')
     entry['ports'] = []
     for item in raw_ports:
         if isinstance(item, bool) or item is None:
@@ -1170,9 +1239,14 @@ def run_parity(
     }
     # Scrub with the full set (env files + discarded Compose literals collected during translate).
     all_secrets = secret_values | ctx['secret_values'] | report.secret_values
+    # Count blockers before scrub so a secret equal to ``blocker`` cannot zero the exit code.
+    blocker_count = len([item for item in report.items if item['severity'] == 'blocker'])
     config = scrub_tree(config, all_secrets)
     services = config['services']
     findings = scrub_tree(report.items, all_secrets)
+    # Late-registered secrets (e.g. command ${:-defaults}) must also scrub project metadata.
+    project = scrub_secrets(text(project), all_secrets)
+    env_summary = scrub_tree(env_summary, all_secrets)
     return {
         'project': project,
         'services_translated': [item['name'] for item in services],
@@ -1180,7 +1254,7 @@ def run_parity(
         'config': config,
         'env': env_summary,
         'findings': findings,
-        'blockers': len([item for item in findings if item['severity'] == 'blocker']),
+        'blockers': blocker_count,
         'discovery': False,
         'note': 'Compose parity is offline assistance only; project SoT is runsub.yaml',
     }

@@ -287,6 +287,173 @@ services:
                 any('services must be a mapping' in item['message'] for item in drafted['gap']['findings']),
             )
 
+    def test_scrub_does_not_corrupt_severity_or_network_enums(self):
+        """P1: secret literals equal to blocker/internal must not rewrite severity or network."""
+        digest = 'b' * 64
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / 'blocker.yml').write_text(
+                """
+services:
+  web:
+    image: nginx:1@sha256:%s
+    environment:
+      TOKEN: blocker
+    ports: ["0.0.0.0:80:80"]
+""" % digest,
+                encoding='utf-8',
+            )
+            blocked = run_parity(root / 'blocker.yml')
+            self.assertGreaterEqual(blocked['blockers'], 1)
+            self.assertTrue(all(
+                item['severity'] in ('blocker', 'deviation', 'note')
+                for item in blocked['findings']
+            ))
+            self.assertTrue(any(
+                item['severity'] == 'blocker' and '127.0.0.1' in item['message']
+                for item in blocked['findings']
+            ))
+
+            (root / 'internal.yml').write_text(
+                """
+services:
+  web:
+    image: nginx:1@sha256:%s
+    environment:
+      TOKEN: internal
+""" % digest,
+                encoding='utf-8',
+            )
+            networked = load_parity(root / 'internal.yml')
+            self.assertEqual(networked['config']['services'][0]['network'], 'internal')
+            from runsub_client.profiles import validate_service
+
+            validate_service(
+                {**networked['config']['services'][0], 'docker_socket': False},
+                networked['config']['project_id'],
+                str(root),
+            )
+
+            from runsub_client.compose_bootstrap import init_from_compose
+
+            drafted = init_from_compose(root / 'blocker.yml', out_dir=root / 'out', full=True)
+            self.assertGreaterEqual(drafted['blockers'], 1)
+            gap = json.loads((root / 'out' / 'compose-gap.json').read_text(encoding='utf-8'))
+            self.assertTrue(all(
+                item['severity'] in ('blocker', 'deviation', 'note') for item in gap['findings']
+            ))
+
+    def test_project_name_scrubbed_after_late_secret_defaults(self):
+        """P1: project name matching a late ${:-} default must not survive in gap/return."""
+        digest = 'b' * 64
+        sentinel = 'secret-sentinel-123'
+        compose = """
+name: %s
+services:
+  web:
+    image: nginx:1@sha256:%s
+    command: ["echo", "${TOKEN:-%s}"]
+""" % (sentinel, digest, sentinel)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / 'compose.yml').write_text(compose, encoding='utf-8')
+            result = run_parity(root / 'compose.yml')
+            blob = (
+                result['project']
+                + json.dumps(gap_dict(result))
+                + json.dumps(result['findings'])
+                + json.dumps(result['config'])
+            )
+            self.assertNotIn(sentinel, blob)
+            self.assertIn('${REDACTED}', result['project'])
+
+            loaded = load_parity(root / 'compose.yml')
+            self.assertNotIn(sentinel, loaded['project'] + json.dumps(gap_dict(loaded)))
+
+            from runsub_client.compose_bootstrap import init_from_compose
+
+            out = root / 'drafts'
+            init_from_compose(root / 'compose.yml', out_dir=out, full=True)
+            for name in ('compose-gap.json', 'runsub.yaml', 'services.json'):
+                self.assertNotIn(sentinel, (out / name).read_text(encoding='utf-8'))
+
+    def test_symlink_to_docker_sock_omits_service(self):
+        """P1: bind source resolving via symlink to docker.sock must omit like a direct mount."""
+        digest = 'e' * 64
+        compose = """
+services:
+  eng:
+    image: x:1@sha256:%s
+    volumes: ["./alias.sock:/engine.sock"]
+""" % digest
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / 'docker.sock').write_text('', encoding='utf-8')
+            (root / 'alias.sock').symlink_to(root / 'docker.sock')
+            (root / 'compose.yml').write_text(compose, encoding='utf-8')
+            result = run_parity(root / 'compose.yml')
+            self.assertEqual(result['config']['services'], [])
+            self.assertTrue(any('socket' in item['message'].lower() for item in result['findings']))
+
+            loaded = load_parity(root / 'compose.yml')
+            self.assertEqual(loaded['config']['services'], [])
+
+            from runsub_client.compose_bootstrap import init_from_compose
+
+            drafted = init_from_compose(root / 'compose.yml', full=True)
+            self.assertEqual(drafted['services_json']['services'], [])
+            self.assertTrue(any('socket' in item['message'].lower() for item in drafted['gap']['findings']))
+
+    def test_scalar_env_file_volumes_ports_networks_are_blockers(self):
+        """P2: env_file/volumes/ports/networks scalars and profiles:[1] → blockers, not TypeError."""
+        digest = 'd' * 64
+        cases = [
+            ('env_file: true', 'env_file'),
+            ('env_file: 42', 'env_file'),
+            ('volumes: true', 'volumes'),
+            ('ports: 8080', 'ports'),
+            ('networks: true', 'networks'),
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for body, needle in cases:
+                compose = """
+services:
+  web:
+    image: nginx:1@sha256:%s
+    %s
+""" % (digest, body)
+                (root / 'compose.yml').write_text(compose, encoding='utf-8')
+                result = run_parity(root / 'compose.yml')
+                self.assertTrue(
+                    any(
+                        item['severity'] == 'blocker' and needle in item['message']
+                        for item in result['findings']
+                        if item['service'] == 'web'
+                    ),
+                    msg=body,
+                )
+                loaded = load_parity(root / 'compose.yml')
+                self.assertTrue(any(needle in item['message'] for item in loaded['findings']))
+
+            (root / 'profiles.yml').write_text(
+                """
+services:
+  web:
+    image: nginx:1@sha256:%s
+    profiles: [1]
+""" % digest,
+                encoding='utf-8',
+            )
+            profiled = run_parity(root / 'profiles.yml')
+            self.assertEqual(profiled['config']['services'], [])
+            self.assertTrue(any('profile' in item['message'] for item in profiled['findings']))
+
+            from runsub_client.compose_bootstrap import init_from_compose
+
+            drafted = init_from_compose(root / 'compose.yml', full=True)
+            self.assertGreaterEqual(drafted['blockers'], 1)
+
     def test_literal_default_in_env_expression_redacted(self):
         """P1: ${TOKEN:-SECRET_SENTINEL} must not emit the literal default."""
         compose = """
