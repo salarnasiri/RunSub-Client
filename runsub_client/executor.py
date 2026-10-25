@@ -50,12 +50,14 @@ class Control:
         self.opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect())
 
     def post(self, action, payload):
-        if action not in {'claim', 'heartbeat', 'complete', 'resume', 'plan', 'identity', 'services', 'manifest', 'schedules'}:
+        if action not in {'claim', 'heartbeat', 'complete', 'resume', 'plan', 'identity', 'services', 'manifest', 'schedules', 'deploy'}:
             raise ValueError('Unsupported action')
         if action == 'manifest':
             self._validate_manifest_report(payload)
         if action == 'schedules':
             self._validate_schedule_report(payload)
+        if action == 'deploy':
+            self._validate_deploy_report(payload)
         encoded = json.dumps(payload).encode()
         if len(encoded) > 8192:
             raise ValueError('Metadata payload too large')
@@ -135,6 +137,18 @@ class Control:
                 if value is not None and (not isinstance(value, str) or not tick.fullmatch(value)):
                     raise ValueError('Invalid schedule tick time')
             seen.add(identity)
+
+    @staticmethod
+    def _validate_deploy_report(payload):
+        """Enum telemetry only: status + statusAt (no detail/logs/paths)."""
+        if not isinstance(payload, dict) or set(payload) != {'status', 'statusAt'}:
+            raise ValueError('Invalid deploy report')
+        if payload['status'] not in {'idle', 'busy', 'failed'}:
+            raise ValueError('Invalid deploy status')
+        tick = re.compile(r'^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\.[0-9]{1,3})?Z$')
+        value = payload['statusAt']
+        if value is not None and (not isinstance(value, str) or not tick.fullmatch(value)):
+            raise ValueError('Invalid deploy statusAt')
 
 
 def validate_job(job):
