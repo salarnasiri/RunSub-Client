@@ -45,8 +45,11 @@ class ServicesTests(unittest.TestCase):
 
     def test_stop_persists_and_engine_queries_are_scoped(self):
         calls=[]
+        owned=json.dumps([{'Config':{'Labels':{'runsub.project':P,'runsub.service':'worker'}}}]).encode()
         def run(argv,env=None):
             calls.append(argv)
+            if argv[:2]==['docker','inspect']:
+                return SimpleNamespace(returncode=0,stdout=owned)
             return SimpleNamespace(returncode=0,stdout=b'')
         config={'project_id':P,'project_root':str(self.root),'services':[service()]}
         s=Supervisor(config,self.state,run=run,process_env={});s.stop('worker')
@@ -63,15 +66,21 @@ class ServicesTests(unittest.TestCase):
 
     def test_failed_deploy_restores_last_healthy_image(self):
         config={'project_id':P,'services':[service()]}
-        run=Mock(return_value=SimpleNamespace(returncode=0,stdout=b''))
+        owned=json.dumps([{'Config':{'Labels':{'runsub.project':P,'runsub.service':'worker'}}}]).encode()
+        calls=[]
+        def run(argv,env=None):
+            calls.append(argv)
+            if argv[:2]==['docker','inspect']:
+                return SimpleNamespace(returncode=0,stdout=owned)
+            return SimpleNamespace(returncode=0,stdout=b'')
         s=Supervisor(config,self.state,run=run,process_env={})
         old=service(image='registry.example/worker@sha256:'+'b'*64)
         with self.state.db() as db:db.execute('INSERT INTO service_good VALUES(?,?)',('worker',json.dumps(old)))
         s.start=Mock(side_effect=[False,True]);s.image_ready=Mock(return_value=True)
         self.assertFalse(s.deploy(service()))
         self.assertEqual(s.start.call_args.args[0]['image'],old['image'])
-        self.assertTrue(any(args.args[0][1]=='stop' for args in run.call_args_list))
-        self.assertFalse(any('--force' in args.args[0] for args in run.call_args_list))
+        self.assertTrue(any(argv[:2]==['docker','stop'] for argv in calls))
+        self.assertFalse(any('--force' in argv for argv in calls))
 
     def test_dependencies_are_started_before_dependants(self):
         services=[service(name='web',depends_on=['db']),service(name='db',profile='service')]

@@ -91,6 +91,23 @@ def main(argv=None):
     lifecycle = commands.add_parser('service')
     lifecycle.add_argument('action', choices=['status', 'start', 'stop', 'restart', 'logs', 'deploy'])
     lifecycle.add_argument('name', nargs='?')
+    deploy = commands.add_parser('deploy', help='Project-scoped deploy (local break-glass; no control-plane HTTP yet)')
+    deploy_cmds = deploy.add_subparsers(dest='deploy_command', required=True)
+    deploy_run = deploy_cmds.add_parser('run', help='Pull digests and recreate labelled project services')
+    deploy_run.add_argument('--names', default='', help='Comma-separated allowlist of service names')
+    deploy_run.add_argument('--skip', default='', help='Comma-separated services to leave untouched')
+    pull_group = deploy_run.add_mutually_exclusive_group()
+    pull_group.add_argument(
+        '--pull',
+        action='store_true',
+        help='Pull missing digest-pinned images (overrides services.json allow_image_pull)',
+    )
+    pull_group.add_argument(
+        '--no-pull',
+        action='store_true',
+        help='Never pull; images must already exist on the project engine',
+    )
+    deploy_cmds.add_parser('status', help='Show local deploy status (idle/busy/failed)')
     create = commands.add_parser('workflow')
     create.add_argument('id')
     create.add_argument('definition')
@@ -242,6 +259,24 @@ def main(argv=None):
         with state.db() as db:
             print(json.dumps([dict(row) for row in db.execute('SELECT id,status,step,created_at FROM jobs ORDER BY created_at DESC LIMIT 100')]))
         return
+    if args.command == 'deploy':
+        from .supervisor import DeployBusy, Supervisor
+        service_config = json.loads(Path(config['service_config']).read_text())
+        service_config = {**service_config, 'project_id': state.project_id, 'project_root': '/project'}
+        supervisor = Supervisor(service_config, state)
+        if args.deploy_command == 'status':
+            print(json.dumps(supervisor.deploy_status()))
+            return
+        names = [item for item in args.names.split(',') if item] or None
+        skip = [item for item in args.skip.split(',') if item] or None
+        pull = True if args.pull else (False if args.no_pull else None)
+        try:
+            result = supervisor.deploy_project(names=names, skip=skip, pull=pull)
+        except DeployBusy as error:
+            print(json.dumps({'ok': False, 'status': 'busy', 'detail': str(error)}))
+            raise SystemExit(1)
+        print(json.dumps(result))
+        raise SystemExit(0 if result.get('ok') else 1)
     if args.command in {'services', 'service'}:
         from .supervisor import Supervisor
         service_config = json.loads(Path(config['service_config']).read_text())
