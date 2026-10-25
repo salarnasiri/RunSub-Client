@@ -61,6 +61,44 @@ class ScheduleReportTests(unittest.TestCase):
         self.assertIsNone(row['lastTickAt'])
         self.assertEqual(row['nextTickAt'], '1970-01-01T01:23:20.000Z')
 
+    def test_interval_to_cron_transition_prefers_enabled_cron(self):
+        """manifest_apply disables but keeps the old interval row; cron must win."""
+        with self.state.db() as db:
+            db.execute("INSERT INTO workflows VALUES('repo/nightly','{\"steps\":[{\"kind\":\"maintenance\"}]}',1)")
+            # Retained after interval→cron type change (enabled=0, stale next_at).
+            db.execute(
+                "INSERT INTO schedules VALUES('repo/nightly','repo/nightly',3600,9999.0,0)"
+            )
+            db.execute(
+                "INSERT INTO cron_schedules VALUES('repo/nightly','repo/nightly',"
+                "'0 3 * * *','UTC','once',1000.0,1,'forbid')"
+            )
+        report = schedule_report(self.state, now=1600.0)
+        self.assertEqual(len(report['schedules']), 1)
+        row = report['schedules'][0]
+        self.assertEqual(row['id'], 'nightly')
+        self.assertTrue(row['enabled'])
+        # Must not surface the disabled interval's stale next_at (9999).
+        self.assertNotEqual(row['nextTickAt'], '1970-01-01T02:46:39.000Z')
+        self.assertIsInstance(row['nextTickAt'], str)
+        Control._validate_schedule_report(report)
+
+    def test_cron_to_interval_transition_prefers_enabled_interval(self):
+        with self.state.db() as db:
+            db.execute("INSERT INTO workflows VALUES('repo/weekly','{\"steps\":[{\"kind\":\"maintenance\"}]}',1)")
+            db.execute(
+                "INSERT INTO cron_schedules VALUES('repo/weekly','repo/weekly',"
+                "'0 3 * * *','UTC','once',1000.0,0,'forbid')"
+            )
+            db.execute(
+                "INSERT INTO schedules VALUES('repo/weekly','repo/weekly',86400,9000.0,1)"
+            )
+        report = schedule_report(self.state, now=8000.0)
+        row = report['schedules'][0]
+        self.assertEqual(row['id'], 'weekly')
+        self.assertTrue(row['enabled'])
+        self.assertEqual(row['nextTickAt'], '1970-01-01T02:30:00.000Z')
+
     def test_validation_rejects_secrets_and_oversize(self):
         Control._validate_schedule_report({
             'schedules': [{'id': 'ok', 'enabled': False, 'lastTickAt': None, 'nextTickAt': None}],

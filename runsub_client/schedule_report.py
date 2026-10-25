@@ -2,6 +2,8 @@
 
 Posts id / enabled / lastTickAt / nextTickAt only — no Admin history, paths,
 expressions, or secrets. Prefers RunSub-local `repo/*` then `cloud/*` rows.
+When interval and cron rows share a public id (type transition keeps the old
+disabled row), prefer the enabled row; on a tie prefer cron over interval.
 """
 from __future__ import annotations
 
@@ -11,6 +13,9 @@ from .manifest_apply import REPO_PREFIX
 
 CLOUD_PREFIX = 'cloud/'
 SCHEDULE_REPORT_LIMIT = 32
+# Within one namespace: interval=0, cron=1 — cron wins equal enablement after type change.
+KIND_INTERVAL = 0
+KIND_CRON = 1
 
 
 def _iso(epoch):
@@ -39,6 +44,19 @@ def _next_cron(expression, zone, after):
     return None
 
 
+def _should_replace(existing, priority, enabled, kind):
+    """True if the candidate beats the row already chosen for this public id."""
+    if existing['_priority'] < priority:
+        return False
+    if existing['_priority'] > priority:
+        return True
+    # Same namespace (repo/* or cloud/*): live enablement beats a retained disabled peer.
+    if existing['enabled'] != enabled:
+        return enabled
+    # Type transition (interval↔cron) keeps both rows; prefer cron when equally enabled.
+    return kind > existing['_kind']
+
+
 def schedule_report(state, limit=SCHEDULE_REPORT_LIMIT, now=None):
     """Build `{schedules:[…]}` from local SQLite; empty list when none apply."""
     import time
@@ -55,20 +73,31 @@ def schedule_report(state, limit=SCHEDULE_REPORT_LIMIT, now=None):
             'SELECT id, workflow_id, next_at, enabled FROM schedules ORDER BY id'
         ):
             public_id, priority = _public_id(row['id'])
-            if public_id is None or (public_id in chosen and chosen[public_id]['_priority'] <= priority):
+            if public_id is None:
+                continue
+            enabled = bool(row['enabled'])
+            if public_id in chosen and not _should_replace(
+                chosen[public_id], priority, enabled, KIND_INTERVAL
+            ):
                 continue
             chosen[public_id] = {
                 'id': public_id,
-                'enabled': bool(row['enabled']),
+                'enabled': enabled,
                 'lastTickAt': _iso(last_by_workflow.get(row['workflow_id'])),
                 'nextTickAt': _iso(row['next_at']),
                 '_priority': priority,
+                '_kind': KIND_INTERVAL,
             }
         for row in db.execute(
             'SELECT id, workflow_id, expression, timezone, enabled FROM cron_schedules ORDER BY id'
         ):
             public_id, priority = _public_id(row['id'])
-            if public_id is None or (public_id in chosen and chosen[public_id]['_priority'] <= priority):
+            if public_id is None:
+                continue
+            enabled = bool(row['enabled'])
+            if public_id in chosen and not _should_replace(
+                chosen[public_id], priority, enabled, KIND_CRON
+            ):
                 continue
             next_at = None
             try:
@@ -77,12 +106,14 @@ def schedule_report(state, limit=SCHEDULE_REPORT_LIMIT, now=None):
                 next_at = None
             chosen[public_id] = {
                 'id': public_id,
-                'enabled': bool(row['enabled']),
+                'enabled': enabled,
                 'lastTickAt': _iso(last_by_workflow.get(row['workflow_id'])),
                 'nextTickAt': _iso(next_at),
                 '_priority': priority,
+                '_kind': KIND_CRON,
             }
     rows = sorted(chosen.values(), key=lambda item: item['id'])[:limit]
     for item in rows:
         item.pop('_priority', None)
+        item.pop('_kind', None)
     return {'schedules': rows}
