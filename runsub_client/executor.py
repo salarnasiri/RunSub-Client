@@ -50,10 +50,12 @@ class Control:
         self.opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect())
 
     def post(self, action, payload):
-        if action not in {'claim', 'heartbeat', 'complete', 'resume', 'plan', 'identity', 'services', 'manifest'}:
+        if action not in {'claim', 'heartbeat', 'complete', 'resume', 'plan', 'identity', 'services', 'manifest', 'schedules'}:
             raise ValueError('Unsupported action')
         if action == 'manifest':
             self._validate_manifest_report(payload)
+        if action == 'schedules':
+            self._validate_schedule_report(payload)
         encoded = json.dumps(payload).encode()
         if len(encoded) > 8192:
             raise ValueError('Metadata payload too large')
@@ -109,6 +111,30 @@ class Control:
         for item in warnings:
             if not isinstance(item, str) or len(item) > 200:
                 raise ValueError('Invalid manifest warning')
+
+    @staticmethod
+    def _validate_schedule_report(payload):
+        """Enum telemetry only: id, enabled, lastTickAt, nextTickAt (no history/paths)."""
+        if not isinstance(payload, dict) or set(payload) != {'schedules'}:
+            raise ValueError('Invalid schedule report')
+        rows = payload['schedules']
+        if not isinstance(rows, list) or len(rows) > 32:
+            raise ValueError('Invalid schedule report')
+        seen = set()
+        tick = re.compile(r'^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\.[0-9]{1,3})?Z$')
+        for row in rows:
+            if not isinstance(row, dict) or set(row) != {'id', 'enabled', 'lastTickAt', 'nextTickAt'}:
+                raise ValueError('Invalid schedule state')
+            identity = row['id']
+            if not isinstance(identity, str) or not re.fullmatch(r'[a-zA-Z0-9_-]{1,60}', identity) or identity in seen:
+                raise ValueError('Invalid schedule identity')
+            if type(row['enabled']) is not bool:
+                raise ValueError('Invalid schedule enablement')
+            for key in ('lastTickAt', 'nextTickAt'):
+                value = row[key]
+                if value is not None and (not isinstance(value, str) or not tick.fullmatch(value)):
+                    raise ValueError('Invalid schedule tick time')
+            seen.add(identity)
 
 
 def validate_job(job):
