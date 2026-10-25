@@ -12,9 +12,13 @@ class EnvfileTests(unittest.TestCase):
         self.assertEqual(entries['QUOTED'], ('${FOO}', True))
 
     def test_parse_rejects_invalid_lines(self):
-        for text in ['=nope', '1BAD=x', 'NOEQUALS', 'BAD NAME=x']:
+        for text in ['=nope', '1BAD=x', 'BAD NAME=x']:
             with self.assertRaises(ValueError):
                 envfile.parse(text)
+
+    def test_parse_bare_key_as_empty_value(self):
+        """Compose accepts a bare KEY (no '=') as an empty value."""
+        self.assertEqual(envfile.parse('TOKEN\n'), {'TOKEN': ('', False)})
 
     def test_interpolate_defaults_required_and_escape(self):
         lookup = lambda name: {'A': 'one'}.get(name)

@@ -105,6 +105,23 @@ def gap_report(compose: dict, digests: dict[str, str] | None = None) -> dict:
     }
 
 
+def _compose_safe_loader(yaml_mod):
+    """SafeLoader that keeps yes/on/true/no/off/false as strings (Compose key parity).
+
+    PyYAML's default implicit bool resolver turns ``ON: public`` into ``{True: …}``,
+    which then crashes environment translation. Compose treats mapping keys as strings.
+    """
+    loader = type('ComposeSafeLoader', (yaml_mod.SafeLoader,), {})
+    # Copy parent resolvers, dropping bool so ON/YES/TRUE stay plain scalars.
+    resolvers = {}
+    for first, entries in yaml_mod.SafeLoader.yaml_implicit_resolvers.items():
+        kept = [(tag, regexp) for tag, regexp in entries if tag != 'tag:yaml.org,2002:bool']
+        if kept:
+            resolvers[first] = kept
+    loader.yaml_implicit_resolvers = resolvers
+    return loader
+
+
 def load_compose_yaml(path) -> dict:
     """Load Compose YAML without echoing secret-bearing source lines on parse failure."""
     yaml = _require_yaml()
@@ -114,7 +131,7 @@ def load_compose_yaml(path) -> dict:
     except OSError as error:
         raise ComposeImportError('compose file could not be read') from error
     try:
-        compose = yaml.safe_load(source)
+        compose = yaml.load(source, Loader=_compose_safe_loader(yaml))
     except yaml.YAMLError:
         raise ComposeImportError('compose file could not be parsed (YAML syntax error)') from None
     if not isinstance(compose, dict):

@@ -607,6 +607,122 @@ services:
             drafted = init_from_compose(root / 'compose.yml', full=True)
             self.assertEqual([item['name'] for item in drafted['services_json']['services']], ['web'])
 
+    def test_yaml_bool_env_key_and_network_true_are_safe(self):
+        """P2: environment ON key stays a string; networks default: true → blocker (no TypeError)."""
+        digest = 'b' * 64
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / 'on.yml').write_text(
+                """
+services:
+  web:
+    image: nginx:1@sha256:%s
+    environment:
+      ON: public
+""" % digest,
+                encoding='utf-8',
+            )
+            result = run_parity(root / 'on.yml')
+            self.assertIn('ON', result['config']['services'][0]['env'])
+            self.assertEqual(result['config']['services'][0]['env']['ON'], '${ON}')
+            loaded = load_parity(root / 'on.yml')
+            self.assertIn('ON', loaded['config']['services'][0]['env'])
+
+            (root / 'net.yml').write_text(
+                """
+services:
+  web:
+    image: nginx:1@sha256:%s
+    networks:
+      default: true
+""" % digest,
+                encoding='utf-8',
+            )
+            networked = run_parity(root / 'net.yml')
+            self.assertGreaterEqual(networked['blockers'], 1)
+            self.assertTrue(
+                any('network' in item['message'] and 'mapping' in item['message'] for item in networked['findings']),
+            )
+            from runsub_client.compose_bootstrap import init_from_compose
+
+            drafted = init_from_compose(root / 'net.yml', full=True)
+            self.assertGreaterEqual(drafted['blockers'], 1)
+
+    def test_declared_secret_file_bad_lines_are_blockers(self):
+        """P2: bare KEY ok; quoted multiline → sanitized blocker, not ValueError."""
+        digest = 'b' * 64
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / 'compose.yml').write_text(
+                """
+services:
+  web:
+    image: nginx:1@sha256:%s
+    env_file: .env.secrets
+""" % digest,
+                encoding='utf-8',
+            )
+            (root / '.env.secrets').write_text('TOKEN\n', encoding='utf-8')
+            bare = run_parity(root / 'compose.yml')
+            self.assertEqual(bare['config']['services'][0]['env_files'], ['.env.secrets'])
+
+            (root / '.env.secrets').write_text('TOKEN="line1\nline2"\n', encoding='utf-8')
+            bad = run_parity(root / 'compose.yml')
+            self.assertGreaterEqual(bad['blockers'], 1)
+            self.assertTrue(any('could not be parsed' in item['message'] for item in bad['findings']))
+            self.assertNotIn('line1', json.dumps(bad['findings']))
+
+            loaded = load_parity(root / 'compose.yml')
+            self.assertGreaterEqual(loaded['blockers'], 1)
+            from runsub_client.compose_bootstrap import init_from_compose
+
+            drafted = init_from_compose(root / 'compose.yml', full=True)
+            self.assertGreaterEqual(drafted['blockers'], 1)
+
+    def test_depends_on_missing_and_cycle_are_blockers(self):
+        """P2: missing/cyclic depends_on fail at import with blockers (not deferred validate_services)."""
+        digest = 'b' * 64
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / 'missing.yml').write_text(
+                """
+services:
+  web:
+    image: nginx:1@sha256:%s
+    depends_on: [missing]
+""" % digest,
+                encoding='utf-8',
+            )
+            missing = run_parity(root / 'missing.yml')
+            self.assertGreaterEqual(missing['blockers'], 1)
+            self.assertTrue(any('Unknown dependency' in item['message'] for item in missing['findings']))
+
+            (root / 'cycle.yml').write_text(
+                """
+services:
+  a:
+    image: nginx:1@sha256:%s
+    depends_on: [b]
+  b:
+    image: nginx:1@sha256:%s
+    depends_on: [a]
+""" % (digest, digest),
+                encoding='utf-8',
+            )
+            cycle = run_parity(root / 'cycle.yml')
+            self.assertGreaterEqual(cycle['blockers'], 1)
+            self.assertTrue(any('Dependency cycle' in item['message'] for item in cycle['findings']))
+
+            loaded = load_parity(root / 'cycle.yml')
+            self.assertGreaterEqual(loaded['blockers'], 1)
+            from runsub_client.compose_bootstrap import init_from_compose
+
+            drafted = init_from_compose(root / 'missing.yml', full=True)
+            self.assertGreaterEqual(drafted['blockers'], 1)
+            self.assertTrue(
+                any('Unknown dependency' in item['message'] for item in drafted['gap']['findings']),
+            )
+
     def test_scalar_env_file_volumes_ports_networks_are_blockers(self):
         """P2: env_file/volumes/ports/networks scalars and profiles:[1] → blockers, not TypeError."""
         digest = 'd' * 64

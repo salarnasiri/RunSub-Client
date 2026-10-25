@@ -148,6 +148,11 @@ def gap_repr(value, secret_values):
     return repr(scrub_gap_value(value, secret_values))
 
 
+# Compose YAML loader keeps yes/on/true as strings; treat those tokens as invalid
+# typed scalars when a field expects a list/mapping/path (e.g. env_file: true).
+BOOLISH_SCALARS = frozenset({'true', 'false', 'yes', 'no', 'on', 'off'})
+
+
 def coerce_sequence(value, report, service, label):
     """Normalize Compose sequence fields to a list; scalars that are not str/dict → blocker."""
     if value is None:
@@ -157,6 +162,14 @@ def coerce_sequence(value, report, service, label):
             service,
             'blocker',
             '%s must be a string, mapping, or list (got %s)'
+            % (label, gap_repr(value, report.secret_values)),
+        )
+        return []
+    if isinstance(value, str) and value.lower() in BOOLISH_SCALARS:
+        report.add(
+            service,
+            'blocker',
+            '%s must be a string, mapping, or list (got boolean-like %s)'
             % (label, gap_repr(value, report.secret_values)),
         )
         return []
@@ -444,19 +457,66 @@ def collect_compose_declared_secret_files(compose, project_dir):
 
     Operators may list secret files on the service without also passing ``--env-file``;
     those values must still seed redaction so command/volume literals cannot leak.
+
+    Returns ``(names, values, errors)`` where ``errors`` are sanitized parse/read messages
+    (never include file contents).
     """
-    secret_paths = []
+    names: set[str] = set()
+    values: set[str] = set()
+    errors: list[str] = []
     seen = set()
     for path in iter_compose_env_file_paths(compose, project_dir):
         key = str(path)
         if key in seen:
             continue
         seen.add(key)
-        if is_secret_env_path(path) and path.is_file():
-            secret_paths.append(path)
-    if not secret_paths:
-        return set(), set()
-    return _collect_secret_material(secret_paths)
+        if not is_secret_env_path(path) or not path.is_file():
+            continue
+        try:
+            file_names, file_values = _collect_secret_material([path])
+        except (ValueError, OSError):
+            errors.append(
+                'declared secret env file %s could not be parsed (invalid env syntax)'
+                % Path(path).name,
+            )
+            continue
+        names |= file_names
+        values |= file_values
+    return names, values, errors
+
+
+def dependency_graph_errors(services):
+    """Return (service, message) blockers for unknown depends_on targets and cycles."""
+    graph = {
+        item['name']: list(item.get('depends_on') or [])
+        for item in services
+        if isinstance(item.get('name'), str)
+    }
+    errors = []
+    for name, deps in graph.items():
+        for dep in deps:
+            if dep not in graph:
+                errors.append((name, 'Unknown dependency'))
+    visited = set()
+    stack = set()
+
+    def visit(name):
+        if name not in graph:
+            return
+        if name in stack:
+            errors.append((name, 'Dependency cycle'))
+            return
+        if name in visited:
+            return
+        stack.add(name)
+        for dep in graph[name]:
+            visit(dep)
+        stack.remove(name)
+        visited.add(name)
+
+    for name in graph:
+        visit(name)
+    return errors
 
 
 def expand_public_nested(raw: str, lookup) -> str:
@@ -1015,6 +1075,14 @@ def translate_service(name, spec, ctx, report):
                 'env_file path must be a string (got %s)' % gap_repr(path, report.secret_values),
             )
             continue
+        if path.lower() in BOOLISH_SCALARS:
+            report.add(
+                name,
+                'blocker',
+                'env_file path must be a filesystem path (got boolean-like %s)'
+                % gap_repr(path, report.secret_values),
+            )
+            continue
         # Prefer project-relative paths; still run through the shared sanitizer.
         entry['env_files'].append(sanitize_compose_string(path, report, name, 'env_file', ctx, do_expand=False))
 
@@ -1043,6 +1111,25 @@ def translate_service(name, spec, ctx, report):
     # Never copy literal Compose environment values or ${NAME:-/:+literal} (may be secrets).
     entry['env'] = {}
     for key, value in (environment or {}).items():
+        if isinstance(key, bool):
+            # Loader should keep ON/YES as strings; still guard if a bool key slips through.
+            key = 'true' if key else 'false'
+        elif isinstance(key, (int, float)):
+            key = text(key)
+        elif not isinstance(key, str):
+            report.add(
+                name,
+                'blocker',
+                'environment key must be a string (got %s)' % gap_repr(key, report.secret_values),
+            )
+            continue
+        if not envfile.NAME.fullmatch(key):
+            report.add(
+                name,
+                'blocker',
+                'environment key %s is not a valid name' % gap_repr(key, report.secret_values),
+            )
+            continue
         if value is None:
             entry['env'][key] = '${%s}' % key
         else:
@@ -1076,7 +1163,40 @@ def translate_service(name, spec, ctx, report):
     if raw_networks is None:
         networks = ['default']
     elif isinstance(raw_networks, dict):
-        networks = list(raw_networks)
+        networks = []
+        for net_key, net_opts in raw_networks.items():
+            if isinstance(net_key, bool):
+                net_key = 'true' if net_key else 'false'
+            elif isinstance(net_key, (int, float)):
+                net_key = text(net_key)
+            if not isinstance(net_key, str):
+                report.add(
+                    name,
+                    'blocker',
+                    'network entry must be a string (got %s)'
+                    % gap_repr(net_key, report.secret_values),
+                )
+                continue
+            # Compose rejects boolean/scalar network options (e.g. default: true).
+            if net_opts is not None and not isinstance(net_opts, dict):
+                report.add(
+                    name,
+                    'blocker',
+                    'network %s options must be a mapping (got %s)'
+                    % (net_key, gap_repr(net_opts, report.secret_values)),
+                )
+                continue
+            if isinstance(net_opts, dict):
+                # Reject boolean-like option values that slipped through as strings.
+                for opt_key, opt_val in net_opts.items():
+                    if isinstance(opt_val, str) and opt_val.lower() in BOOLISH_SCALARS:
+                        report.add(
+                            name,
+                            'blocker',
+                            'network %s option %s must not be a bare boolean'
+                            % (net_key, gap_repr(opt_key, report.secret_values)),
+                        )
+            networks.append(net_key)
     else:
         networks = coerce_sequence(raw_networks, report, name, 'networks') or ['default']
     cleaned_networks = []
@@ -1321,11 +1441,26 @@ def run_parity(
 
     public_paths = [path for path in env_paths if not is_secret_env_path(path)]
     secret_paths = [path for path in env_paths if is_secret_env_path(path)]
-    secret_names, secret_values = _collect_secret_material(secret_paths)
+    secret_names: set[str] = set()
+    secret_values: set[str] = set()
+    secret_file_errors: list[str] = []
+    for path in secret_paths:
+        try:
+            names, values = _collect_secret_material([path])
+        except (ValueError, OSError):
+            secret_file_errors.append(
+                'secret env file %s could not be parsed (invalid env syntax)' % Path(path).name,
+            )
+            continue
+        secret_names |= names
+        secret_values |= values
     # Also seed from Compose-declared env_file: .env.secrets (no CLI --env-file required).
-    declared_names, declared_values = collect_compose_declared_secret_files(compose, project_dir)
+    declared_names, declared_values, declared_errors = collect_compose_declared_secret_files(
+        compose, project_dir,
+    )
     secret_names |= declared_names
     secret_values |= declared_values
+    secret_file_errors.extend(declared_errors)
     # Register discarded Compose environment literals before any field translation.
     secret_values |= collect_compose_literal_secrets(compose)
 
@@ -1340,6 +1475,8 @@ def run_parity(
             raise ComposeImportError('digests file must be a JSON object')
 
     report = Report(secret_values)
+    for message in secret_file_errors:
+        report.add('env', 'blocker', message)
     ctx = {
         'project': project_dir.name,
         'project_dir': project_dir,
@@ -1424,6 +1561,14 @@ def run_parity(
                 'message': message,
             })
             blocker_count += 1
+    # Dependency graph (missing targets / cycles) — same checks as profiles.validate_services.
+    for service_name, message in dependency_graph_errors(services):
+        findings.append({
+            'service': service_name,
+            'severity': 'blocker',
+            'message': scrub_secrets(message, all_secrets),
+        })
+        blocker_count += 1
     return {
         'project': project,
         'services_translated': [item['name'] for item in services],

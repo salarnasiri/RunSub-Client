@@ -30,8 +30,12 @@ def parse(text):
             line = line[7:].lstrip()
         name, separator, raw = line.partition('=')
         name = name.strip()
-        if not separator or not NAME.fullmatch(name):
+        if not NAME.fullmatch(name):
             raise ValueError('Invalid env line %d' % number)
+        # Compose accepts a bare KEY (no '=') as an empty value.
+        if not separator:
+            entries[name] = ('', False)
+            continue
         entries[name] = _unquote(raw)
     return entries
 
