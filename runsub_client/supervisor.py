@@ -3,12 +3,17 @@
 Phase 0 wrap: optional read-only observation of an external Compose stack. Mutating
 docker calls always use the process DOCKER_HOST (project DinD). Observe-only host
 targeting uses wrap.docker_host or RUNSUB_OBSERVE_DOCKER_HOST and never stop/start/rm.
+
+Phase 3: project-scoped deploy recreates labelled siblings in depends_on order with
+digest pull, health-gated rollback, and a local idle/busy/failed status. No HTTP yet.
 """
+import fcntl
 import hashlib
 import json
 import os
 import subprocess
 import time
+from contextlib import contextmanager
 from . import profiles
 
 CLIENT_ENV={'PATH','HOME','DOCKER_HOST','DOCKER_CONFIG','XDG_RUNTIME_DIR'}
@@ -23,6 +28,11 @@ CLI_ROUTING_ENV=CLIENT_ENV|PROXY_ENV
 FORBIDDEN_ENV={'RUNSUB_RUNNER_TOKEN','RUNSUB_ENVIRONMENT_TOKEN'}
 COMPOSE_PROJECT_LABEL='com.docker.compose.project'
 COMPOSE_SERVICE_LABEL='com.docker.compose.service'
+DEPLOY_STATUSES=frozenset({'idle','busy','failed'})
+
+
+class DeployBusy(RuntimeError):
+    """Another project deploy holds the exclusive lock (409-equivalent)."""
 
 
 def docker(args,env=None):
@@ -49,7 +59,16 @@ class Supervisor:
         with state.db() as db:
             db.executescript('''CREATE TABLE IF NOT EXISTS service_overrides(name TEXT PRIMARY KEY,enabled INTEGER NOT NULL CHECK(enabled IN(0,1)));
                 CREATE TABLE IF NOT EXISTS service_good(name TEXT PRIMARY KEY,definition TEXT NOT NULL);
-                CREATE TABLE IF NOT EXISTS service_status(name TEXT PRIMARY KEY,status TEXT NOT NULL,health TEXT NOT NULL);''')
+                CREATE TABLE IF NOT EXISTS service_status(name TEXT PRIMARY KEY,status TEXT NOT NULL,health TEXT NOT NULL);
+                CREATE TABLE IF NOT EXISTS deploy_state(
+                    id INTEGER PRIMARY KEY CHECK(id=1),
+                    status TEXT NOT NULL CHECK(status IN('idle','busy','failed')),
+                    updated_at REAL NOT NULL,
+                    detail TEXT NOT NULL DEFAULT '');''')
+            db.execute(
+                "INSERT OR IGNORE INTO deploy_state(id,status,updated_at,detail) VALUES(1,'idle',?, '')",
+                (time.time(),),
+            )
 
     def container(self,name):
         return profiles.service_container_name({'name':name},self.project_id)
@@ -258,9 +277,12 @@ class Supervisor:
             if self.clock()>=deadline:return False
             time.sleep(1)
 
-    def image_ready(self,image):
+    def image_ready(self,image,*,allow_pull=None):
+        if not isinstance(image,str) or not profiles.DIGEST.fullmatch(image):
+            raise ValueError('Refuse tag-only image; use an approved digest-pinned image')
         if not self._mutate(['docker','image','inspect',image]).returncode:return True
-        if not self.config.get('allow_image_pull',False):return False
+        pull=self.config.get('allow_image_pull',False) if allow_pull is None else bool(allow_pull)
+        if not pull:return False
         return self._mutate(['docker','pull',image]).returncode==0
 
     def start(self,service):
@@ -294,6 +316,8 @@ class Supervisor:
         with self.state.db() as db:row=db.execute('SELECT definition FROM service_good WHERE name=?',(name,)).fetchone()
         if not self.image_ready(service['image']):return False
         target=self.container(name)
+        if not target.startswith('runsub-'+self.project_id+'-'):
+            raise ValueError('Refusing to deploy non-project container')
         self._mutate(['docker','stop',target])
         if self._mutate(['docker','rm',target]).returncode:return False
         if self.start(service):return True
@@ -301,6 +325,151 @@ class Supervisor:
         self._mutate(['docker','rm',target])
         if row:self.start(json.loads(row[0]))
         return False
+
+    def deploy_lock_path(self):
+        return self.state.path+'.deploy.lock'
+
+    def deploy_status(self):
+        with self.state.db() as db:
+            row=db.execute('SELECT status,updated_at,detail FROM deploy_state WHERE id=1').fetchone()
+        if not row:
+            return {'status':'idle','updated_at':None,'detail':''}
+        return {'status':row[0],'updated_at':row[1],'detail':row[2] or ''}
+
+    def _set_deploy_status(self,status,detail=''):
+        if status not in DEPLOY_STATUSES:
+            raise ValueError('Invalid deploy status')
+        with self.state.db() as db:
+            db.execute(
+                'INSERT INTO deploy_state(id,status,updated_at,detail) VALUES(1,?,?,?) '
+                'ON CONFLICT(id) DO UPDATE SET status=excluded.status,updated_at=excluded.updated_at,detail=excluded.detail',
+                (status,time.time(),detail or ''),
+            )
+
+    @contextmanager
+    def _exclusive_deploy_lock(self):
+        with open(self.deploy_lock_path(),'w') as handle:
+            try:
+                fcntl.flock(handle,fcntl.LOCK_EX|fcntl.LOCK_NB)
+            except BlockingIOError as error:
+                raise DeployBusy('Project deploy already running') from error
+            try:
+                yield
+            finally:
+                fcntl.flock(handle,fcntl.LOCK_UN)
+
+    def _ordered_services(self):
+        by_name={service['name']:service for service in self.services}
+        ordered=[];visited=set()
+        def visit(name):
+            if name in visited:return
+            for dependency in by_name[name].get('depends_on',[]):visit(dependency)
+            visited.add(name);ordered.append(by_name[name])
+        for name in by_name:visit(name)
+        return ordered
+
+    def _load_service_good(self,name):
+        with self.state.db() as db:
+            row=db.execute('SELECT definition FROM service_good WHERE name=?',(name,)).fetchone()
+        return json.loads(row[0]) if row else None
+
+    def _save_service_good(self,service):
+        with self.state.db() as db:
+            db.execute(
+                'INSERT INTO service_good VALUES(?,?) ON CONFLICT(name) DO UPDATE SET definition=excluded.definition',
+                (service['name'],json.dumps(service)),
+            )
+
+    def _restore_service_good(self,definition):
+        """Recreate a project service from a prior good definition (labelled siblings only)."""
+        if not definition:
+            return False
+        name=definition['name']
+        target=self.container(name)
+        if not target.startswith('runsub-'+self.project_id+'-'):
+            raise ValueError('Refusing to restore non-project container')
+        self._mutate(['docker','stop',target])
+        self._mutate(['docker','rm',target])
+        if not self.start(definition):
+            return False
+        self._save_service_good(definition)
+        return True
+
+    def deploy_project(self,names=None,skip=None,*,pull=None):
+        """Pull digest-pinned images and recreate this project's labelled services.
+
+        Walks enabled services in depends_on order (optional allowlist / skip list),
+        health-gates each recreate, and on mid-batch failure rolls already-switched
+        services back to their pre-deploy service_good snapshots. Status is
+        idle/busy/failed with an exclusive file lock (crash clears stale busy).
+        """
+        if self.wrap and not self.wrap.get('mutate',False):
+            raise ValueError('Wrap observe mode refuses to deploy containers')
+        known={service['name'] for service in self.services}
+        skip_set=set(skip or ())
+        if skip_set-known:
+            raise ValueError('Unknown service in skip list')
+        if names is not None:
+            name_set=set(names)
+            if not name_set:
+                raise ValueError('Empty service allowlist')
+            if name_set-known:
+                raise ValueError('Unknown service')
+        else:
+            name_set=None
+        with self._exclusive_deploy_lock():
+            current=self.deploy_status()
+            if current['status']=='busy':
+                # Lock is free but status stuck busy → prior crash; clear then proceed.
+                self._set_deploy_status('failed','stale busy cleared after crash')
+            self._set_deploy_status('busy','')
+            outcomes=[]
+            try:
+                self.network_and_volumes()
+                targets=[]
+                for service in self._ordered_services():
+                    name=service['name']
+                    if name in skip_set:
+                        continue
+                    if name_set is not None and name not in name_set:
+                        continue
+                    if not self.enabled(name):
+                        continue
+                    targets.append(service)
+                allow_pull=self.config.get('allow_image_pull',False) if pull is None else bool(pull)
+                for service in targets:
+                    image=service['image']
+                    if not self.image_ready(image,allow_pull=allow_pull):
+                        detail='image unavailable for '+service['name']
+                        self._set_deploy_status('failed',detail)
+                        return {'ok':False,'status':'failed','outcomes':outcomes,'detail':detail}
+                    outcomes.append(('pull',service['name'],True))
+                snapshots={service['name']:self._load_service_good(service['name']) for service in targets}
+                switched=[]
+                for service in targets:
+                    name=service['name']
+                    ok=self.deploy(service)
+                    outcomes.append(('deploy',name,ok))
+                    if not ok:
+                        for prior in reversed(switched):
+                            restored=self._restore_service_good(snapshots.get(prior))
+                            outcomes.append(('rollback',prior,restored))
+                        detail='health-gated deploy failed for '+name
+                        self._set_deploy_status('failed',detail)
+                        return {'ok':False,'status':'failed','outcomes':outcomes,'detail':detail}
+                    switched.append(name)
+                    self._save_service_good(service)
+                    self.failures.pop(name,None)
+                    self.retry_at.pop(name,None)
+                self._persist_status()
+                self._set_deploy_status('idle','')
+                return {'ok':True,'status':'idle','outcomes':outcomes,'detail':''}
+            except DeployBusy:
+                raise
+            except Exception as error:
+                detail=str(error)[:200]
+                self._set_deploy_status('failed',detail)
+                raise
 
     def _persist_status(self):
         with self.state.db() as db:
@@ -313,13 +482,8 @@ class Supervisor:
             self._persist_status()
             return []
         self.network_and_volumes()
-        observed=self.observe();by_name={service['name']:service for service in self.services}
-        ordered=[];visited=set()
-        def visit(name):
-            if name in visited:return
-            for dependency in by_name[name].get('depends_on',[]):visit(dependency)
-            visited.add(name);ordered.append(by_name[name])
-        for name in by_name:visit(name)
+        observed=self.observe()
+        ordered=self._ordered_services()
         outcomes=[]
         for service in ordered:
             name=service['name'];current=observed.get(name)
@@ -348,7 +512,8 @@ class Supervisor:
                 self.failures[name]=self.failures.get(name,0)+1
                 self.retry_at[name]=self.clock()+min(300,2**min(self.failures[name],8))
         # Removed declarations are stopped gracefully. Data volumes are never deleted.
-        for name in set(observed)-set(by_name):
+        declared={service['name'] for service in self.services}
+        for name in set(observed)-declared:
             if observed[name].get('source')=='wrap':continue
             if observed[name]['status']=='running':outcomes.append(('stop',name,self._mutate(['docker','stop',self.container(name)]).returncode==0))
         self._persist_status()
