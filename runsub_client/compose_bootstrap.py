@@ -31,10 +31,7 @@ def draft_runsub_yaml(project_name: str, service_ids: list[str]) -> str:
         '  description: >',
         '    Draft from Docker Compose. Add agents and workflows after review.',
         '',
-        'agents: []',
-        '',
-        'workflows: []',
-        '',
+        # Omit empty agents/workflows — flow `[]` is E_YAML_FLOW under the runsub profile.
         'services:',
     ]
     for sid in service_ids:

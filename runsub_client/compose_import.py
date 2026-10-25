@@ -105,25 +105,31 @@ def gap_report(compose: dict, digests: dict[str, str] | None = None) -> dict:
     }
 
 
-def normalize_compose_mapping_keys(obj):
+def normalize_compose_mapping_keys(obj, *, parent_key=None):
     """Stringify bool/int/float mapping keys; leave boolean *values* intact.
 
     PyYAML turns ``ON: public`` into ``{True: …}``. Compose treats keys as strings, but
     field values like ``read_only: false`` must remain real booleans.
+
+    Integer/float keys under ``services`` are preserved so callers can reject non-string
+    service names (YAML ``123:``) instead of silently coercing them to ``"123"``.
     """
     if isinstance(obj, list):
-        return [normalize_compose_mapping_keys(item) for item in obj]
+        return [normalize_compose_mapping_keys(item, parent_key=None) for item in obj]
     if isinstance(obj, dict):
         out = {}
         for key, value in obj.items():
             if isinstance(key, bool):
                 # Prefer ON/OFF — the common Compose env-key spellings that become bools.
                 new_key = 'ON' if key else 'OFF'
+            elif parent_key == 'services' and isinstance(key, (int, float)):
+                new_key = key
             elif isinstance(key, (int, float)):
                 new_key = str(key)
             else:
                 new_key = key
-            out[new_key] = normalize_compose_mapping_keys(value)
+            child_parent = key if isinstance(key, str) else None
+            out[new_key] = normalize_compose_mapping_keys(value, parent_key=child_parent)
         return out
     return obj
 

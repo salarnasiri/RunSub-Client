@@ -649,7 +649,7 @@ services:
             self.assertGreaterEqual(drafted['blockers'], 1)
 
     def test_declared_secret_file_bad_lines_are_blockers(self):
-        """P2: bare KEY and quoted multiline → sanitized blockers, not ValueError."""
+        """P2: bare KEY → sanitized blocker; unclosed quote → blocker without echoing interiors."""
         digest = 'b' * 64
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -668,7 +668,7 @@ services:
             self.assertGreaterEqual(bare['blockers'], 1)
             self.assertTrue(any('bare key' in item['message'] for item in bare['findings']))
 
-            (root / '.env.secrets').write_text('TOKEN="line1\nline2"\n', encoding='utf-8')
+            (root / '.env.secrets').write_text('TOKEN="line1\nline2\n', encoding='utf-8')
             bad = run_parity(root / 'compose.yml')
             self.assertGreaterEqual(bad['blockers'], 1)
             self.assertTrue(any('could not be parsed' in item['message'] for item in bad['findings']))
@@ -722,7 +722,7 @@ services:
             self.assertGreaterEqual(drafted['blockers'], 1)
 
     def test_read_only_false_and_healthcheck_disable_false_preserved(self):
-        """P2: real YAML booleans — read_only:false must not become true; disable:false keeps health."""
+        """P2: real YAML booleans — read_only:false must emit False; disable:false keeps health."""
         digest = 'b' * 64
         compose = """
 services:
@@ -738,12 +738,16 @@ services:
             (root / 'compose.yml').write_text(compose, encoding='utf-8')
             result = run_parity(root / 'compose.yml')
             web = result['config']['services'][0]
-            self.assertNotEqual(web.get('read_only'), True)
+            self.assertIs(web.get('read_only'), False)
             self.assertIn('healthcheck', web)
             self.assertEqual(web['healthcheck']['command'], ['true'])
             loaded = load_parity(root / 'compose.yml')
-            self.assertNotEqual(loaded['config']['services'][0].get('read_only'), True)
+            self.assertIs(loaded['config']['services'][0].get('read_only'), False)
             self.assertIn('healthcheck', loaded['config']['services'][0])
+            from runsub_client.compose_bootstrap import init_from_compose
+
+            drafted = init_from_compose(root / 'compose.yml', full=True)
+            self.assertIs(drafted['services_json']['services'][0].get('read_only'), False)
 
     def test_numeric_service_key_and_malformed_shapes_are_blockers(self):
         """P2: numeric keys / scalar depends_on / top-level networks true → blockers, not crash."""
@@ -1360,6 +1364,166 @@ services:
             gap = json.loads((out / 'compose-gap.json').read_text(encoding='utf-8'))
             self.assertNotIn('SECRET_SENTINEL', json.dumps(gap))
             self.assertTrue(any('socket' in item['message'].lower() for item in gap['findings']))
+
+    def test_multiline_quoted_secret_registers_full_value_for_scrub(self):
+        """P1: TOKEN=\"first\\nCANARY\\nlast\" must scrub canary from findings and emit."""
+        digest = 'b' * 64
+        canary = 'CANARY_SECRET_714982'
+        compose = """
+services:
+  web:
+    image: nginx:1@sha256:%s
+    env_file: .env.secrets
+    command: ["echo", "%s"]
+    restart: %s
+""" % (digest, canary, canary)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / '.env.secrets').write_text(
+                'TOKEN="first\n%s\nlast"\n' % canary,
+                encoding='utf-8',
+            )
+            (root / 'compose.yml').write_text(compose, encoding='utf-8')
+            result = run_parity(root / 'compose.yml')
+            blob = (
+                json.dumps(result['config'])
+                + json.dumps(gap_dict(result))
+                + json.dumps(result['findings'])
+            )
+            self.assertNotIn(canary, blob)
+            web = result['config']['services'][0]
+            self.assertEqual(web['command'], ['echo', '${REDACTED}'])
+            self.assertEqual(web['restart'], '${REDACTED}')
+            self.assertFalse(
+                any('bare key' in item['message'] for item in result['findings']),
+            )
+
+            loaded = load_parity(root / 'compose.yml', env_files=['.env.secrets'])
+            self.assertNotIn(canary, json.dumps(loaded['config']) + json.dumps(loaded['findings']))
+            from runsub_client.compose_bootstrap import init_from_compose
+
+            out = root / 'drafts'
+            drafted = init_from_compose(root / 'compose.yml', out_dir=out, full=True)
+            self.assertNotIn(canary, (out / 'services.json').read_text(encoding='utf-8'))
+            self.assertNotIn(canary, json.dumps(drafted['gap']))
+
+    def test_public_env_file_multiline_and_invalid_utf8_are_blockers(self):
+        """P2: public multiline → blocker not ValueError; invalid UTF-8 secrets → blocker."""
+        digest = 'b' * 64
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / 'compose.yml').write_text(
+                """
+services:
+  web:
+    image: nginx:1@sha256:%s
+""" % digest,
+                encoding='utf-8',
+            )
+            (root / '.env.vars').write_text('FOO="line1\nline2"\n', encoding='utf-8')
+            public = run_parity(root / 'compose.yml', env_files=[root / '.env.vars'])
+            self.assertGreaterEqual(public['blockers'], 1)
+            self.assertTrue(
+                any(
+                    item['severity'] == 'blocker' and 'could not be parsed' in item['message']
+                    for item in public['findings']
+                ),
+            )
+            loaded = load_parity(root / 'compose.yml', env_files=[str(root / '.env.vars')])
+            self.assertGreaterEqual(loaded['blockers'], 1)
+
+            (root / 'secret.yml').write_text(
+                """
+services:
+  web:
+    image: nginx:1@sha256:%s
+    env_file: .env.secrets
+""" % digest,
+                encoding='utf-8',
+            )
+            (root / '.env.secrets').write_bytes(b'TOKEN=\xff\xfe\n')
+            utf8 = run_parity(root / 'secret.yml')
+            self.assertGreaterEqual(utf8['blockers'], 1)
+            self.assertTrue(
+                any('invalid UTF-8' in item['message'] for item in utf8['findings']),
+            )
+            via_cli = load_parity(root / 'secret.yml', env_files=['.env.secrets'])
+            self.assertGreaterEqual(via_cli['blockers'], 1)
+            self.assertTrue(any('invalid UTF-8' in item['message'] for item in via_cli['findings']))
+
+    def test_numeric_service_name_and_scalar_shapes_are_blockers(self):
+        """P2: numeric service name / networks:true / depends_on:false / priority:true → blockers."""
+        digest = 'b' * 64
+        from runsub_client.compose_bootstrap import init_from_compose
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / 'num.yml').write_text(
+                """
+services:
+  123:
+    image: nginx:1@sha256:%s
+""" % digest,
+                encoding='utf-8',
+            )
+            numbered = run_parity(root / 'num.yml')
+            self.assertGreaterEqual(numbered['blockers'], 1)
+            self.assertEqual(numbered['services_translated'], [])
+            self.assertTrue(
+                any('service name must be a string' in item['message'] for item in numbered['findings']),
+            )
+            drafted = init_from_compose(root / 'num.yml', full=True)
+            self.assertGreaterEqual(drafted['blockers'], 1)
+
+            (root / 'nets.yml').write_text(
+                """
+networks: true
+services:
+  web:
+    image: nginx:1@sha256:%s
+""" % digest,
+                encoding='utf-8',
+            )
+            nets = run_parity(root / 'nets.yml')
+            self.assertGreaterEqual(nets['blockers'], 1)
+            self.assertTrue(
+                any('top-level networks' in item['message'] for item in nets['findings']),
+            )
+
+            (root / 'dep.yml').write_text(
+                """
+services:
+  web:
+    image: nginx:1@sha256:%s
+    depends_on: false
+""" % digest,
+                encoding='utf-8',
+            )
+            dep = run_parity(root / 'dep.yml')
+            self.assertGreaterEqual(dep['blockers'], 1)
+            self.assertTrue(any('depends_on' in item['message'] for item in dep['findings']))
+
+            (root / 'prio.yml').write_text(
+                """
+services:
+  web:
+    image: nginx:1@sha256:%s
+    networks:
+      default:
+        priority: true
+""" % digest,
+                encoding='utf-8',
+            )
+            prio = run_parity(root / 'prio.yml')
+            self.assertGreaterEqual(prio['blockers'], 1)
+            self.assertTrue(
+                any(
+                    item['severity'] == 'blocker' and 'boolean' in item['message']
+                    for item in prio['findings']
+                ),
+            )
+            loaded = load_parity(root / 'prio.yml')
+            self.assertGreaterEqual(loaded['blockers'], 1)
 
 
 if __name__ == '__main__':

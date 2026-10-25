@@ -452,18 +452,52 @@ def iter_compose_env_file_paths(compose, project_dir):
             yield full
 
 
-def _parse_secret_env_text_fail_closed(raw_text: str, path_label: str):
-    """Line-by-line secret env parse: keep prior secrets even when a later line fails.
+def _quote_is_closed(text: str, quote: str) -> bool:
+    """True when ``text`` starts with ``quote`` and contains a matching closer."""
+    if not text.startswith(quote):
+        return False
+    index = 1
+    length = len(text)
+    while index < length:
+        char = text[index]
+        if quote == '"' and char == '\\':
+            index += 2
+            continue
+        if char == quote:
+            return True
+        index += 1
+    return False
 
-    Returns ``(names, values, errors)``. Errors never include file contents. Bare keys
+
+def _register_secret_value_fragments(value: str, values: set[str]) -> None:
+    """Register a secret value plus each line so interior canaries still scrub."""
+    if not value:
+        return
+    values.add(value)
+    for line in value.splitlines():
+        piece = line.strip().strip('"\'')
+        if piece:
+            values.add(piece)
+
+
+def _parse_secret_env_text_fail_closed(raw_text: str, path_label: str):
+    """Secret env parse: keep prior secrets even when a later line fails.
+
+    Supports Compose multiline quoted values (``TOKEN="first\\n…\\nlast"``) so interior
+    lines register for scrub instead of being misread as bare keys. Returns
+    ``(names, values, errors)``. Errors never include file contents. Bare keys
     (``TOKEN`` with no ``=``) are recorded as blockers for secret files.
     """
     names: set[str] = set()
     values: set[str] = set()
     errors: list[str] = []
-    for number, line in enumerate(raw_text.splitlines(), 1):
-        stripped = line.strip()
+    lines = raw_text.splitlines()
+    index = 0
+    while index < len(lines):
+        number = index + 1
+        stripped = lines[index].strip()
         if not stripped or stripped.startswith('#'):
+            index += 1
             continue
         if stripped.startswith('export '):
             stripped = stripped[7:].lstrip()
@@ -474,6 +508,7 @@ def _parse_secret_env_text_fail_closed(raw_text: str, path_label: str):
                 'secret env file %s could not be parsed (invalid env syntax at line %d)'
                 % (path_label, number),
             )
+            index += 1
             continue
         if not separator:
             # Bare KEY — Compose allows empty, but secret files must not silently pass.
@@ -482,13 +517,41 @@ def _parse_secret_env_text_fail_closed(raw_text: str, path_label: str):
                 'secret env file %s has bare key %s without a value (line %d)'
                 % (path_label, name, number),
             )
+            index += 1
             continue
-        value, _literal = envfile._unquote(rest)
+
+        merged = rest
+        probe = rest.lstrip()
+        quote = probe[:1] if probe[:1] in '"\'' else None
+        if quote and not _quote_is_closed(probe, quote):
+            start_number = number
+            closed = False
+            while index + 1 < len(lines):
+                index += 1
+                merged = merged + '\n' + lines[index]
+                if _quote_is_closed(merged.lstrip(), quote):
+                    closed = True
+                    break
+            if not closed:
+                # Unclosed quote: register seen fragments for scrub; never echo interiors.
+                _register_secret_value_fragments(merged, values)
+                # Also strip a leading opener so interior lines still register.
+                _register_secret_value_fragments(merged.lstrip()[1:] if merged.lstrip()[:1] == quote else merged, values)
+                names.add(name)
+                errors.append(
+                    'secret env file %s could not be parsed (invalid env syntax at line %d)'
+                    % (path_label, start_number),
+                )
+                index += 1
+                continue
+
+        value, _literal = envfile._unquote(merged.lstrip() if quote else merged)
         names.add(name)
         if value:
-            values.add(value)
+            _register_secret_value_fragments(value, values)
             _cleaned, _stripped, literals = strip_defaults_nested(value)
             values |= {item for item in literals if item}
+        index += 1
     return names, values, errors
 
 
@@ -501,6 +564,9 @@ def _collect_secret_material_fail_closed(secret_paths):
         label = Path(path).name
         try:
             raw_text = Path(path).read_text(encoding='utf-8')
+        except UnicodeDecodeError:
+            errors.append('secret env file %s could not be read (invalid UTF-8)' % label)
+            continue
         except OSError:
             errors.append('secret env file %s could not be read' % label)
             continue
@@ -764,7 +830,7 @@ def split_outside_references(value):
 
 def _depends_names(spec, report=None, service=None):
     depends = spec.get('depends_on')
-    if depends is None or depends is False or depends == []:
+    if depends is None or depends == []:
         return []
     if isinstance(depends, dict):
         return [text(key) if not isinstance(key, str) else key for key in depends]
@@ -783,15 +849,7 @@ def _depends_names(spec, report=None, service=None):
                     % gap_repr(item, report.secret_values),
                 )
         return names
-    if isinstance(depends, str):
-        if report is not None and service is not None:
-            report.add(
-                service,
-                'blocker',
-                'depends_on must be a list or mapping (got %s)'
-                % gap_repr(depends, report.secret_values),
-            )
-        return []
+    # Scalars including false/true/numbers are invalid (Compose rejects them).
     if report is not None and service is not None:
         report.add(
             service,
@@ -1113,8 +1171,18 @@ def translate_service(name, spec, ctx, report):
         entry['user'] = expand(spec['user'], 'user')
     if 'working_dir' in spec:
         entry['workdir'] = expand(spec['working_dir'], 'working_dir')
-    if spec.get('read_only'):
-        entry['read_only'] = True
+    if 'read_only' in spec:
+        raw_readonly = spec['read_only']
+        if isinstance(raw_readonly, bool):
+            # Emit explicitly — runtime defaults missing read_only to True.
+            entry['read_only'] = raw_readonly
+        else:
+            report.add(
+                name,
+                'blocker',
+                'read_only must be a boolean (got %s)'
+                % gap_repr(raw_readonly, report.secret_values),
+            )
     if 'cap_add' in spec:
         report.add(name, 'note', 'compose cap_add ignored; RunSub keeps Docker defaults minus NET_RAW')
 
@@ -1275,7 +1343,9 @@ def translate_service(name, spec, ctx, report):
                 continue
             if isinstance(net_opts, dict):
                 for opt_key, opt_val in net_opts.items():
-                    if isinstance(opt_val, str) and opt_val.lower() in BOOLISH_SCALARS:
+                    if isinstance(opt_val, bool) or (
+                        isinstance(opt_val, str) and opt_val.lower() in BOOLISH_SCALARS
+                    ):
                         report.add(
                             name,
                             'blocker',
@@ -1283,7 +1353,7 @@ def translate_service(name, spec, ctx, report):
                             % (net_key, gap_repr(opt_key, report.secret_values)),
                         )
                     elif isinstance(opt_val, (list, dict)) or (
-                        opt_val is not None and not isinstance(opt_val, (str, bool, int, float))
+                        opt_val is not None and not isinstance(opt_val, (str, int, float))
                     ):
                         report.add(
                             name,
@@ -1412,7 +1482,7 @@ def _env_names_safe(path, report):
     """Names-only read that never raises; parse failures become sanitized blockers."""
     try:
         return envfile.names([path])
-    except (ValueError, OSError):
+    except (ValueError, OSError, UnicodeError):
         report.add(
             'env',
             'blocker',
@@ -1424,7 +1494,7 @@ def _env_names_safe(path, report):
                 Path(path).read_text(encoding='utf-8'), Path(path).name,
             )
             return names
-        except OSError:
+        except (OSError, UnicodeError):
             return set()
 
 
@@ -1467,11 +1537,30 @@ def load_public_lookup(public_paths, process_env, secret_values):
 
     Vars whose raw values contained `${NAME:-literal}` are blocked from expansion
     (treated like secret-backed) so `TAG=${TOKEN:-SECRET}` cannot become SECRET in images.
+
+    Returns ``(lookup, blocked_names, secret_values, errors)``. Read/parse failures
+    become sanitized blocker messages (never raise ValueError/UnicodeDecodeError).
     """
     blocked = set()
     raw_map = {}
+    errors: list[str] = []
     for path in public_paths:
-        parsed = envfile.parse(Path(path).read_text(encoding='utf-8'))
+        label = Path(path).name
+        try:
+            raw_text = Path(path).read_text(encoding='utf-8')
+        except UnicodeDecodeError:
+            errors.append('public env file %s could not be read (invalid UTF-8)' % label)
+            continue
+        except OSError:
+            errors.append('public env file %s could not be read' % label)
+            continue
+        try:
+            parsed = envfile.parse(raw_text)
+        except ValueError:
+            errors.append(
+                'public env file %s could not be parsed (invalid env syntax)' % label,
+            )
+            continue
         for name, (raw, literal) in parsed.items():
             if literal:
                 raw_map[name] = raw
@@ -1519,7 +1608,7 @@ def load_public_lookup(public_paths, process_env, secret_values):
             return None
         return values.get(name)
 
-    return lookup, blocked, secret_values
+    return lookup, blocked, secret_values, errors
 
 
 def run_parity(
@@ -1561,7 +1650,7 @@ def run_parity(
     secret_values |= collect_compose_literal_secrets(compose)
 
     process_env = {} if process_env is None else process_env
-    lookup, blocked_expand_names, secret_values = load_public_lookup(
+    lookup, blocked_expand_names, secret_values, public_file_errors = load_public_lookup(
         public_paths, process_env, secret_values,
     )
     digest_map = digests or {}
@@ -1573,7 +1662,19 @@ def run_parity(
     report = Report(secret_values)
     for message in secret_file_errors:
         report.add('env', 'blocker', message)
-    compose_networks = compose.get('networks') if isinstance(compose.get('networks'), dict) else {}
+    for message in public_file_errors:
+        report.add('env', 'blocker', message)
+    raw_top_networks = compose.get('networks')
+    if raw_top_networks is not None and not isinstance(raw_top_networks, dict):
+        report.add(
+            'project',
+            'blocker',
+            'top-level networks must be a mapping (got %s)'
+            % gap_repr(raw_top_networks, report.secret_values),
+        )
+        compose_networks = {}
+    else:
+        compose_networks = raw_top_networks or {}
     for net_key, net_opts in compose_networks.items():
         if net_opts is not None and not isinstance(net_opts, dict):
             report.add(
@@ -1584,7 +1685,16 @@ def run_parity(
             )
         elif isinstance(net_opts, dict):
             for opt_key, opt_val in net_opts.items():
-                if isinstance(opt_val, (list, dict)):
+                if isinstance(opt_val, bool) or (
+                    isinstance(opt_val, str) and opt_val.lower() in BOOLISH_SCALARS
+                ):
+                    report.add(
+                        'project',
+                        'blocker',
+                        'top-level network %s option %s must not be a bare boolean'
+                        % (text(net_key), gap_repr(opt_key, report.secret_values)),
+                    )
+                elif isinstance(opt_val, (list, dict)):
                     report.add(
                         'project',
                         'blocker',
