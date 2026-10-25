@@ -452,6 +452,65 @@ def iter_compose_env_file_paths(compose, project_dir):
             yield full
 
 
+def _parse_secret_env_text_fail_closed(raw_text: str, path_label: str):
+    """Line-by-line secret env parse: keep prior secrets even when a later line fails.
+
+    Returns ``(names, values, errors)``. Errors never include file contents. Bare keys
+    (``TOKEN`` with no ``=``) are recorded as blockers for secret files.
+    """
+    names: set[str] = set()
+    values: set[str] = set()
+    errors: list[str] = []
+    for number, line in enumerate(raw_text.splitlines(), 1):
+        stripped = line.strip()
+        if not stripped or stripped.startswith('#'):
+            continue
+        if stripped.startswith('export '):
+            stripped = stripped[7:].lstrip()
+        name, separator, rest = stripped.partition('=')
+        name = name.strip()
+        if not envfile.NAME.fullmatch(name):
+            errors.append(
+                'secret env file %s could not be parsed (invalid env syntax at line %d)'
+                % (path_label, number),
+            )
+            continue
+        if not separator:
+            # Bare KEY — Compose allows empty, but secret files must not silently pass.
+            names.add(name)
+            errors.append(
+                'secret env file %s has bare key %s without a value (line %d)'
+                % (path_label, name, number),
+            )
+            continue
+        value, _literal = envfile._unquote(rest)
+        names.add(name)
+        if value:
+            values.add(value)
+            _cleaned, _stripped, literals = strip_defaults_nested(value)
+            values |= {item for item in literals if item}
+    return names, values, errors
+
+
+def _collect_secret_material_fail_closed(secret_paths):
+    """Names + values from secret env files; never discard earlier lines on parse error."""
+    names: set[str] = set()
+    values: set[str] = set()
+    errors: list[str] = []
+    for path in secret_paths:
+        label = Path(path).name
+        try:
+            raw_text = Path(path).read_text(encoding='utf-8')
+        except OSError:
+            errors.append('secret env file %s could not be read' % label)
+            continue
+        file_names, file_values, file_errors = _parse_secret_env_text_fail_closed(raw_text, label)
+        names |= file_names
+        values |= file_values
+        errors.extend(file_errors)
+    return names, values, errors
+
+
 def collect_compose_declared_secret_files(compose, project_dir):
     """Load secret names/values from Compose-declared env_file paths (e.g. .env.secrets).
 
@@ -459,7 +518,7 @@ def collect_compose_declared_secret_files(compose, project_dir):
     those values must still seed redaction so command/volume literals cannot leak.
 
     Returns ``(names, values, errors)`` where ``errors`` are sanitized parse/read messages
-    (never include file contents).
+    (never include file contents). Fail-closed: valid lines before a bad line still scrub.
     """
     names: set[str] = set()
     values: set[str] = set()
@@ -472,16 +531,10 @@ def collect_compose_declared_secret_files(compose, project_dir):
         seen.add(key)
         if not is_secret_env_path(path) or not path.is_file():
             continue
-        try:
-            file_names, file_values = _collect_secret_material([path])
-        except (ValueError, OSError):
-            errors.append(
-                'declared secret env file %s could not be parsed (invalid env syntax)'
-                % Path(path).name,
-            )
-            continue
+        file_names, file_values, file_errors = _collect_secret_material_fail_closed([path])
         names |= file_names
         values |= file_values
+        errors.extend(file_errors)
     return names, values, errors
 
 
@@ -709,20 +762,43 @@ def split_outside_references(value):
     return parts + [current]
 
 
-def _depends_names(spec):
+def _depends_names(spec, report=None, service=None):
     depends = spec.get('depends_on')
-    if not depends:
+    if depends is None or depends is False or depends == []:
         return []
     if isinstance(depends, dict):
-        return list(depends)
+        return [text(key) if not isinstance(key, str) else key for key in depends]
     if isinstance(depends, list):
         names = []
         for item in depends:
             if isinstance(item, str):
                 names.append(item)
             elif isinstance(item, dict):
-                names.extend(item)
+                names.extend(text(key) if not isinstance(key, str) else key for key in item)
+            elif report is not None and service is not None:
+                report.add(
+                    service,
+                    'blocker',
+                    'depends_on entry must be a string (got %s)'
+                    % gap_repr(item, report.secret_values),
+                )
         return names
+    if isinstance(depends, str):
+        if report is not None and service is not None:
+            report.add(
+                service,
+                'blocker',
+                'depends_on must be a list or mapping (got %s)'
+                % gap_repr(depends, report.secret_values),
+            )
+        return []
+    if report is not None and service is not None:
+        report.add(
+            service,
+            'blocker',
+            'depends_on must be a list or mapping (got %s)'
+            % gap_repr(depends, report.secret_values),
+        )
     return []
 
 
@@ -921,12 +997,23 @@ def _emit_command_list(name, label, value, report, ctx):
 
 
 def translate_service(name, spec, ctx, report):
+    if not isinstance(name, str):
+        report.add(
+            'project',
+            'blocker',
+            'service name must be a string (got %s)' % gap_repr(name, report.secret_values),
+        )
+        return None
     if not isinstance(spec, dict):
         report.add(name, 'blocker', 'service must be a mapping')
         return None
-    unknown = sorted(set(spec) - HANDLED)
+    unknown = sorted(set(spec) - HANDLED, key=lambda item: text(item))
     for key in unknown:
-        report.add(name, 'blocker', 'compose key not supported by RunSub: ' + key)
+        report.add(
+            name,
+            'blocker',
+            'compose key not supported by RunSub: %s' % text(key),
+        )
     if spec.get('profiles') is not None:
         profs = spec.get('profiles')
         if not isinstance(profs, (list, tuple)):
@@ -1187,13 +1274,21 @@ def translate_service(name, spec, ctx, report):
                 )
                 continue
             if isinstance(net_opts, dict):
-                # Reject boolean-like option values that slipped through as strings.
                 for opt_key, opt_val in net_opts.items():
                     if isinstance(opt_val, str) and opt_val.lower() in BOOLISH_SCALARS:
                         report.add(
                             name,
                             'blocker',
                             'network %s option %s must not be a bare boolean'
+                            % (net_key, gap_repr(opt_key, report.secret_values)),
+                        )
+                    elif isinstance(opt_val, (list, dict)) or (
+                        opt_val is not None and not isinstance(opt_val, (str, bool, int, float))
+                    ):
+                        report.add(
+                            name,
+                            'blocker',
+                            'network %s option %s has an unsupported value'
                             % (net_key, gap_repr(opt_key, report.secret_values)),
                         )
             networks.append(net_key)
@@ -1260,7 +1355,7 @@ def translate_service(name, spec, ctx, report):
                 'port %s is not a 127.0.0.1 binding' % gap_repr(port, report.secret_values),
             )
 
-    depends = _depends_names(spec)
+    depends = _depends_names(spec, report, name)
     if depends:
         cleaned_deps = [
             sanitize_compose_string(dep, report, name, 'depends_on', ctx, do_expand=False)
@@ -1313,11 +1408,31 @@ def translate_service(name, spec, ctx, report):
     return entry
 
 
+def _env_names_safe(path, report):
+    """Names-only read that never raises; parse failures become sanitized blockers."""
+    try:
+        return envfile.names([path])
+    except (ValueError, OSError):
+        report.add(
+            'env',
+            'blocker',
+            'env file %s could not be parsed (invalid env syntax)' % Path(path).name,
+        )
+        # Fall back to fail-closed line scan for names only (no values into report).
+        try:
+            names, _values, _errors = _parse_secret_env_text_fail_closed(
+                Path(path).read_text(encoding='utf-8'), Path(path).name,
+            )
+            return names
+        except OSError:
+            return set()
+
+
 def env_parity(files, ctx, report, example_files):
     """Names-only env parity. Never loads or reports secret values."""
     defined = set()
     for path in files:
-        defined |= envfile.names([path])
+        defined |= _env_names_safe(path, report)
     for name, uses in sorted(ctx['referenced'].items()):
         # operator may be None (${NAME}) or '-' / '?' — never compare None with str in sort.
         for service, operator in sorted(uses, key=lambda pair: (pair[0], pair[1] or '')):
@@ -1332,7 +1447,7 @@ def env_parity(files, ctx, report, example_files):
         'referenced_but_not_in_files': undefined,
     }
     for path in example_files:
-        missing = sorted(envfile.names([path]) - defined)
+        missing = sorted(_env_names_safe(path, report) - defined)
         summary['missing_from_files_vs_' + Path(path).name] = missing
         for name in missing:
             report.add('env', 'blocker', '%s lists %s but the env files do not define it' % (Path(path).name, name))
@@ -1341,16 +1456,9 @@ def env_parity(files, ctx, report, example_files):
 
 def _collect_secret_material(secret_paths):
     """Names + values from secret env files. Values are for redaction only — never for lookup."""
-    names = set()
-    values = set()
-    for path in secret_paths:
-        parsed = envfile.parse(Path(path).read_text(encoding='utf-8'))
-        names.update(parsed)
-        for _key, (raw, _literal) in parsed.items():
-            if raw:
-                values.add(raw)
-                _cleaned, _stripped, literals = strip_defaults_nested(raw)
-                values |= literals
+    names, values, errors = _collect_secret_material_fail_closed(secret_paths)
+    if errors:
+        raise ValueError(errors[0])
     return names, values
 
 
@@ -1441,19 +1549,7 @@ def run_parity(
 
     public_paths = [path for path in env_paths if not is_secret_env_path(path)]
     secret_paths = [path for path in env_paths if is_secret_env_path(path)]
-    secret_names: set[str] = set()
-    secret_values: set[str] = set()
-    secret_file_errors: list[str] = []
-    for path in secret_paths:
-        try:
-            names, values = _collect_secret_material([path])
-        except (ValueError, OSError):
-            secret_file_errors.append(
-                'secret env file %s could not be parsed (invalid env syntax)' % Path(path).name,
-            )
-            continue
-        secret_names |= names
-        secret_values |= values
+    secret_names, secret_values, secret_file_errors = _collect_secret_material_fail_closed(secret_paths)
     # Also seed from Compose-declared env_file: .env.secrets (no CLI --env-file required).
     declared_names, declared_values, declared_errors = collect_compose_declared_secret_files(
         compose, project_dir,
@@ -1477,13 +1573,31 @@ def run_parity(
     report = Report(secret_values)
     for message in secret_file_errors:
         report.add('env', 'blocker', message)
+    compose_networks = compose.get('networks') if isinstance(compose.get('networks'), dict) else {}
+    for net_key, net_opts in compose_networks.items():
+        if net_opts is not None and not isinstance(net_opts, dict):
+            report.add(
+                'project',
+                'blocker',
+                'top-level network %s options must be a mapping (got %s)'
+                % (text(net_key), gap_repr(net_opts, report.secret_values)),
+            )
+        elif isinstance(net_opts, dict):
+            for opt_key, opt_val in net_opts.items():
+                if isinstance(opt_val, (list, dict)):
+                    report.add(
+                        'project',
+                        'blocker',
+                        'top-level network %s option %s has an unsupported value'
+                        % (text(net_key), gap_repr(opt_key, report.secret_values)),
+                    )
     ctx = {
         'project': project_dir.name,
         'project_dir': project_dir,
         'project_id': project_id,
         'lookup': lookup,
         'volumes': compose.get('volumes') if isinstance(compose.get('volumes'), dict) else {},
-        'compose_networks': compose.get('networks') if isinstance(compose.get('networks'), dict) else {},
+        'compose_networks': compose_networks if isinstance(compose_networks, dict) else {},
         'digests': digest_map,
         'referenced': {},
         'agent_services': set(agent_services or ()),
@@ -1503,6 +1617,13 @@ def run_parity(
         report.add('project', 'blocker', 'compose services must be a mapping')
         services_raw = {}
     for name, spec in services_raw.items():
+        if not isinstance(name, str):
+            report.add(
+                'project',
+                'blocker',
+                'service name must be a string (got %s)' % gap_repr(name, report.secret_values),
+            )
+            continue
         entry = translate_service(name, spec, ctx, report)
         if entry:
             services.append(entry)
@@ -1567,6 +1688,14 @@ def run_parity(
             'service': service_name,
             'severity': 'blocker',
             'message': scrub_secrets(message, all_secrets),
+        })
+        blocker_count += 1
+    # Full-list caps that validate_services enforces (e.g. >100 services).
+    if len(services) > 100:
+        findings.append({
+            'service': 'project',
+            'severity': 'blocker',
+            'message': 'Invalid service list',
         })
         blocker_count += 1
     return {

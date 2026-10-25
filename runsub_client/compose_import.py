@@ -105,21 +105,27 @@ def gap_report(compose: dict, digests: dict[str, str] | None = None) -> dict:
     }
 
 
-def _compose_safe_loader(yaml_mod):
-    """SafeLoader that keeps yes/on/true/no/off/false as strings (Compose key parity).
+def normalize_compose_mapping_keys(obj):
+    """Stringify bool/int/float mapping keys; leave boolean *values* intact.
 
-    PyYAML's default implicit bool resolver turns ``ON: public`` into ``{True: …}``,
-    which then crashes environment translation. Compose treats mapping keys as strings.
+    PyYAML turns ``ON: public`` into ``{True: …}``. Compose treats keys as strings, but
+    field values like ``read_only: false`` must remain real booleans.
     """
-    loader = type('ComposeSafeLoader', (yaml_mod.SafeLoader,), {})
-    # Copy parent resolvers, dropping bool so ON/YES/TRUE stay plain scalars.
-    resolvers = {}
-    for first, entries in yaml_mod.SafeLoader.yaml_implicit_resolvers.items():
-        kept = [(tag, regexp) for tag, regexp in entries if tag != 'tag:yaml.org,2002:bool']
-        if kept:
-            resolvers[first] = kept
-    loader.yaml_implicit_resolvers = resolvers
-    return loader
+    if isinstance(obj, list):
+        return [normalize_compose_mapping_keys(item) for item in obj]
+    if isinstance(obj, dict):
+        out = {}
+        for key, value in obj.items():
+            if isinstance(key, bool):
+                # Prefer ON/OFF — the common Compose env-key spellings that become bools.
+                new_key = 'ON' if key else 'OFF'
+            elif isinstance(key, (int, float)):
+                new_key = str(key)
+            else:
+                new_key = key
+            out[new_key] = normalize_compose_mapping_keys(value)
+        return out
+    return obj
 
 
 def load_compose_yaml(path) -> dict:
@@ -131,12 +137,12 @@ def load_compose_yaml(path) -> dict:
     except OSError as error:
         raise ComposeImportError('compose file could not be read') from error
     try:
-        compose = yaml.load(source, Loader=_compose_safe_loader(yaml))
+        compose = yaml.safe_load(source)
     except yaml.YAMLError:
         raise ComposeImportError('compose file could not be parsed (YAML syntax error)') from None
     if not isinstance(compose, dict):
         raise ComposeImportError('compose file must be a mapping')
-    return compose
+    return normalize_compose_mapping_keys(compose)
 
 
 def load_compose_gap(path, digests_path=None) -> dict:

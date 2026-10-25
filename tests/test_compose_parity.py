@@ -649,7 +649,7 @@ services:
             self.assertGreaterEqual(drafted['blockers'], 1)
 
     def test_declared_secret_file_bad_lines_are_blockers(self):
-        """P2: bare KEY ok; quoted multiline → sanitized blocker, not ValueError."""
+        """P2: bare KEY and quoted multiline → sanitized blockers, not ValueError."""
         digest = 'b' * 64
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -665,6 +665,8 @@ services:
             (root / '.env.secrets').write_text('TOKEN\n', encoding='utf-8')
             bare = run_parity(root / 'compose.yml')
             self.assertEqual(bare['config']['services'][0]['env_files'], ['.env.secrets'])
+            self.assertGreaterEqual(bare['blockers'], 1)
+            self.assertTrue(any('bare key' in item['message'] for item in bare['findings']))
 
             (root / '.env.secrets').write_text('TOKEN="line1\nline2"\n', encoding='utf-8')
             bad = run_parity(root / 'compose.yml')
@@ -672,11 +674,125 @@ services:
             self.assertTrue(any('could not be parsed' in item['message'] for item in bad['findings']))
             self.assertNotIn('line1', json.dumps(bad['findings']))
 
-            loaded = load_parity(root / 'compose.yml')
+            loaded = load_parity(root / 'compose.yml', env_files=['.env.secrets'])
             self.assertGreaterEqual(loaded['blockers'], 1)
             from runsub_client.compose_bootstrap import init_from_compose
 
             drafted = init_from_compose(root / 'compose.yml', full=True)
+            self.assertGreaterEqual(drafted['blockers'], 1)
+
+    def test_secret_parse_fail_closed_keeps_prior_canary_for_scrub(self):
+        """P1: TOKEN=canary then bad multiline must still redact canary from command/restart."""
+        digest = 'b' * 64
+        canary = 'CANARY_SECRET_714982'
+        compose = """
+services:
+  web:
+    image: nginx:1@sha256:%s
+    env_file: .env.secrets
+    command: ["echo", "%s"]
+    restart: %s
+""" % (digest, canary, canary)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / '.env.secrets').write_text(
+                'TOKEN=%s\nBAD="line1\nline2"\n' % canary,
+                encoding='utf-8',
+            )
+            (root / 'compose.yml').write_text(compose, encoding='utf-8')
+            result = run_parity(root / 'compose.yml')
+            blob = (
+                json.dumps(result['config'])
+                + json.dumps(gap_dict(result))
+                + json.dumps(result['findings'])
+            )
+            self.assertNotIn(canary, blob)
+            self.assertGreaterEqual(result['blockers'], 1)
+            web = result['config']['services'][0]
+            self.assertEqual(web['command'], ['echo', '${REDACTED}'])
+            self.assertEqual(web['restart'], '${REDACTED}')
+
+            loaded = load_parity(root / 'compose.yml', env_files=['.env.secrets'])
+            self.assertNotIn(canary, json.dumps(loaded['config']) + json.dumps(loaded['findings']))
+            from runsub_client.compose_bootstrap import init_from_compose
+
+            out = root / 'drafts'
+            drafted = init_from_compose(root / 'compose.yml', out_dir=out, full=True)
+            self.assertNotIn(canary, (out / 'services.json').read_text(encoding='utf-8'))
+            self.assertGreaterEqual(drafted['blockers'], 1)
+
+    def test_read_only_false_and_healthcheck_disable_false_preserved(self):
+        """P2: real YAML booleans — read_only:false must not become true; disable:false keeps health."""
+        digest = 'b' * 64
+        compose = """
+services:
+  web:
+    image: nginx:1@sha256:%s
+    read_only: false
+    healthcheck:
+      disable: false
+      test: ["CMD", "true"]
+""" % digest
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / 'compose.yml').write_text(compose, encoding='utf-8')
+            result = run_parity(root / 'compose.yml')
+            web = result['config']['services'][0]
+            self.assertNotEqual(web.get('read_only'), True)
+            self.assertIn('healthcheck', web)
+            self.assertEqual(web['healthcheck']['command'], ['true'])
+            loaded = load_parity(root / 'compose.yml')
+            self.assertNotEqual(loaded['config']['services'][0].get('read_only'), True)
+            self.assertIn('healthcheck', loaded['config']['services'][0])
+
+    def test_numeric_service_key_and_malformed_shapes_are_blockers(self):
+        """P2: numeric keys / scalar depends_on / top-level networks true → blockers, not crash."""
+        digest = 'b' * 64
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / 'num.yml').write_text(
+                """
+services:
+  web:
+    image: nginx:1@sha256:%s
+    123: public
+""" % digest,
+                encoding='utf-8',
+            )
+            numbered = run_parity(root / 'num.yml')
+            self.assertGreaterEqual(numbered['blockers'], 1)
+            self.assertTrue(any('123' in item['message'] for item in numbered['findings']))
+
+            (root / 'dep.yml').write_text(
+                """
+services:
+  web:
+    image: nginx:1@sha256:%s
+    depends_on: missing
+""" % digest,
+                encoding='utf-8',
+            )
+            dep = run_parity(root / 'dep.yml')
+            self.assertGreaterEqual(dep['blockers'], 1)
+            self.assertTrue(any('depends_on' in item['message'] for item in dep['findings']))
+
+            (root / 'net.yml').write_text(
+                """
+networks:
+  default: true
+services:
+  web:
+    image: nginx:1@sha256:%s
+""" % digest,
+                encoding='utf-8',
+            )
+            nets = run_parity(root / 'net.yml')
+            self.assertGreaterEqual(nets['blockers'], 1)
+            self.assertTrue(any('network' in item['message'] for item in nets['findings']))
+
+            from runsub_client.compose_bootstrap import init_from_compose
+
+            drafted = init_from_compose(root / 'num.yml', full=True)
             self.assertGreaterEqual(drafted['blockers'], 1)
 
     def test_depends_on_missing_and_cycle_are_blockers(self):
