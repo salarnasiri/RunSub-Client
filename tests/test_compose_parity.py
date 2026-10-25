@@ -9,7 +9,13 @@ try:
 except ImportError:
     HAS_YAML = False
 
-from runsub_client.compose_parity import gap_dict, load_parity, run_parity
+from runsub_client.compose_parity import (
+    gap_dict,
+    gap_repr,
+    load_parity,
+    run_parity,
+    scrub_secrets,
+)
 
 COMPOSE = """
 name: demo
@@ -344,6 +350,82 @@ services:
             result = run_parity(root / 'compose.yml')
             blob = json.dumps(result['config']) + json.dumps(gap_dict(result)) + json.dumps(result['findings'])
             self.assertNotIn('SECRET_SENTINEL', blob)
+
+    def test_gap_repr_redacts_before_formatting_backslash_secrets(self):
+        """P1: scrub-before-repr so SECRET\\\\suffix cannot defeat post-format scrub."""
+        secret = 'SECRET_SENTINEL\\suffix'
+        # Raw %r embeds doubled backslashes that a naive raw-substring scrub misses.
+        leaked = 'anonymous or malformed volume %r' % (secret,)
+        self.assertIn('SECRET_SENTINEL', leaked)
+        self.assertNotIn(secret, leaked)  # raw secret (one \\) is absent from repr text
+        safe = 'anonymous or malformed volume %s' % gap_repr(secret, {secret})
+        self.assertNotIn('SECRET_SENTINEL', safe)
+        self.assertIn('${REDACTED}', safe)
+        # Defense in depth: scrub_secrets also clears already-repr'd escapes.
+        self.assertNotIn('SECRET_SENTINEL', scrub_secrets(leaked, {secret}))
+
+    def test_gap_messages_redact_backslash_secret_before_repr(self):
+        """P1: malformed volume/port/health gaps never echo repr-escaped secret bodies.
+
+        Rejudge6 repro: `${TOKEN:-SECRET_SENTINEL\\suffix}` seeds the scrub set, then a
+        raw volume/port/health value matching that secret is rejected via gap_repr.
+        Covers API + compose-parity (`load_parity`) + `init --full`.
+        """
+        secret = 'SECRET_SENTINEL\\suffix'
+        compose = """
+services:
+  web:
+    image: nginx:1@sha256:%s
+    environment:
+      TOKEN: ${TOKEN:-%s}
+    volumes: [%s]
+    ports:
+      - target: %s
+    healthcheck:
+      test: [%s]
+""" % ('b' * 64, secret, json.dumps(secret), json.dumps(secret), json.dumps(secret))
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / 'compose.yml').write_text(compose, encoding='utf-8')
+
+            result = run_parity(root / 'compose.yml')
+            blob = (
+                json.dumps(result['config'])
+                + json.dumps(gap_dict(result))
+                + json.dumps(result['findings'])
+            )
+            self.assertNotIn('SECRET_SENTINEL', blob)
+            messages = ' '.join(item['message'] for item in result['findings'])
+            self.assertNotIn(repr(secret), messages)
+            self.assertTrue(
+                any('malformed volume' in item['message'] for item in result['findings']),
+            )
+
+            loaded = load_parity(root / 'compose.yml')
+            self.assertNotIn('SECRET_SENTINEL', json.dumps(loaded['findings']) + json.dumps(gap_dict(loaded)))
+
+            from runsub_client.compose_bootstrap import init_from_compose
+
+            out = root / 'drafts'
+            drafted = init_from_compose(root / 'compose.yml', out_dir=out, full=True)
+            gap_blob = (out / 'compose-gap.json').read_text(encoding='utf-8')
+            self.assertNotIn('SECRET_SENTINEL', gap_blob)
+            self.assertNotIn('SECRET_SENTINEL', json.dumps(drafted))
+
+        # Same leak class via .env.secrets (compose-parity --env-file path).
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / 'compose.yml').write_text(
+                'services:\n  web:\n    image: nginx:1@sha256:%s\n    volumes: [%s]\n'
+                % ('c' * 64, json.dumps(secret)),
+                encoding='utf-8',
+            )
+            (root / '.env.secrets').write_text('TOKEN=%s\n' % secret, encoding='utf-8')
+            via_env = load_parity(root / 'compose.yml', env_files=['.env.secrets'])
+            self.assertNotIn(
+                'SECRET_SENTINEL',
+                json.dumps(via_env['findings']) + json.dumps(gap_dict(via_env)),
+            )
 
     def test_public_env_default_value_does_not_expand_into_image(self):
         """P1: TAG=${TOKEN:-SECRET} in .env.vars must not become SECRET in image/gap."""

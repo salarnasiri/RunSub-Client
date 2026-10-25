@@ -63,11 +63,21 @@ def text(value):
 
 
 def scrub_secrets(value, secret_values):
-    """Replace known secret substrings so findings/config never echo env file values."""
+    """Replace known secret substrings so findings/config never echo env file values.
+
+    Also replaces the repr-escaped form of each secret (e.g. ``SECRET\\\\suffix``)
+    so a late ``%r`` / ``repr`` cannot defeat exact-substring scrubbing.
+    """
     result = text(value)
     for secret in sorted(secret_values, key=len, reverse=True):
-        if secret and secret in result:
+        if not secret:
+            continue
+        if secret in result:
             result = result.replace(secret, '${REDACTED}')
+        # repr(secret)[1:-1] is the escaped body (quotes stripped), e.g. a\\b for a\b.
+        escaped = repr(secret)[1:-1]
+        if escaped != secret and escaped in result:
+            result = result.replace(escaped, '${REDACTED}')
     return result
 
 
@@ -80,6 +90,22 @@ def scrub_tree(obj, secret_values):
     if isinstance(obj, dict):
         return {key: scrub_tree(value, secret_values) for key, value in obj.items()}
     return obj
+
+
+def scrub_gap_value(value, secret_values):
+    """Recursively redact secrets before any gap formatting / ``repr``."""
+    if isinstance(value, str):
+        return scrub_secrets(value, secret_values)
+    if isinstance(value, list):
+        return [scrub_gap_value(item, secret_values) for item in value]
+    if isinstance(value, dict):
+        return {key: scrub_gap_value(val, secret_values) for key, val in value.items()}
+    return value
+
+
+def gap_repr(value, secret_values):
+    """Safe ``%r`` for gap/blocker text: redact first so ``\\\\`` escapes cannot leak."""
+    return repr(scrub_gap_value(value, secret_values))
 
 
 def is_secret_env_path(path) -> bool:
@@ -402,7 +428,11 @@ def duration(value, report, service, label):
         seconds = int(match.group(1) or 0) * 60 + int(match.group(2) or 0)
         if 0 < seconds <= 9999:
             return '%ds' % seconds
-    report.add(service, 'blocker', '%s %r cannot be expressed' % (label, value))
+    report.add(
+        service,
+        'blocker',
+        '%s %s cannot be expressed' % (label, gap_repr(value, report.secret_values)),
+    )
     return None
 
 
@@ -452,8 +482,8 @@ def _map_network(compose_key, compose_networks, report, service):
     report.add(
         service,
         'note',
-        'compose network %r mapped to project network internal (RunSub only supports internal|egress)'
-        % compose_key,
+        'compose network %s mapped to project network internal (RunSub only supports internal|egress)'
+        % gap_repr(compose_key, report.secret_values),
     )
     return 'internal'
 
@@ -466,18 +496,30 @@ def translate_health(name, health, entry, report, ctx):
         command = ['sh', '-c', sanitize_compose_string(test, report, name, 'healthcheck', ctx)]
     elif isinstance(test, list) and test and test[0] == 'CMD':
         if len(test) < 2:
-            report.add(name, 'blocker', 'unsupported healthcheck test %r' % (test,))
+            report.add(
+                name,
+                'blocker',
+                'unsupported healthcheck test %s' % gap_repr(test, report.secret_values),
+            )
             return
         command = [
             sanitize_compose_string(item, report, name, 'healthcheck', ctx) for item in test[1:]
         ]
     elif isinstance(test, list) and test and test[0] == 'CMD-SHELL':
         if len(test) < 2:
-            report.add(name, 'blocker', 'unsupported healthcheck test %r' % (test,))
+            report.add(
+                name,
+                'blocker',
+                'unsupported healthcheck test %s' % gap_repr(test, report.secret_values),
+            )
             return
         command = ['sh', '-c', sanitize_compose_string(test[1], report, name, 'healthcheck', ctx)]
     else:
-        report.add(name, 'blocker', 'unsupported healthcheck test %r' % (test,))
+        report.add(
+            name,
+            'blocker',
+            'unsupported healthcheck test %s' % gap_repr(test, report.secret_values),
+        )
         return
     result = {'command': command}
     for key in ('interval', 'timeout', 'start_period'):
@@ -491,7 +533,11 @@ def translate_health(name, health, entry, report, ctx):
         try:
             result['retries'] = int(raw)
         except (TypeError, ValueError):
-            report.add(name, 'blocker', 'healthcheck retries %r is not an integer' % raw)
+            report.add(
+                name,
+                'blocker',
+                'healthcheck retries %s is not an integer' % gap_repr(raw, report.secret_values),
+            )
     if 'start_interval' in health:
         report.add(name, 'blocker', 'healthcheck start_interval is not supported')
     entry['healthcheck'] = result
@@ -515,7 +561,11 @@ def translate_volume(name, item, entry, ctx, report, expand):
         readonly = len(parts) > 2 and 'ro' in parts[2].split(',')
         kind = 'bind' if source.startswith(('.', '/', '~')) else 'volume'
     if not source or not target:
-        report.add(name, 'blocker', 'anonymous or malformed volume %r' % (item,))
+        report.add(
+            name,
+            'blocker',
+            'anonymous or malformed volume %s' % gap_repr(item, report.secret_values),
+        )
         return
     # Phase 3: socket if source OR target is the engine socket (e.g. ./engine.sock:/var/run/docker.sock).
     if is_docker_socket_path(source) or is_docker_socket_path(target):
@@ -540,8 +590,8 @@ def translate_volume(name, item, entry, ctx, report, expand):
             report.add(
                 name,
                 'blocker',
-                'bind source %r is outside the project root; remap under the install root or supply an operator map'
-                % source,
+                'bind source %s is outside the project root; remap under the install root or supply an operator map'
+                % gap_repr(source, report.secret_values),
             )
             return
         entry['volumes'].append({
@@ -553,7 +603,11 @@ def translate_volume(name, item, entry, ctx, report, expand):
         return
     declared = ctx['volumes'].get(source)
     if declared is None:
-        report.add(name, 'blocker', 'volume %r is not declared at the top level' % source)
+        report.add(
+            name,
+            'blocker',
+            'volume %s is not declared at the top level' % gap_repr(source, report.secret_values),
+        )
     volume = source
     if isinstance(declared, dict) and declared.get('name') is not None:
         volume = expand(declared['name'], 'volume name')
@@ -630,7 +684,11 @@ def translate_service(name, spec, ctx, report):
         try:
             entry['cpus'] = float(cpus_raw)
         except (TypeError, ValueError):
-            report.add(name, 'blocker', 'cpus %r is not a number' % cpus_raw)
+            report.add(
+                name,
+                'blocker',
+                'cpus %s is not a number' % gap_repr(cpus_raw, report.secret_values),
+            )
     if 'mem_limit' in spec:
         entry['memory'] = expand(spec['mem_limit'], 'mem_limit').lower().replace('b', '')
         if 'memswap_limit' in spec:
@@ -644,7 +702,11 @@ def translate_service(name, spec, ctx, report):
         try:
             entry['pids_limit'] = int(raw)
         except (TypeError, ValueError):
-            report.add(name, 'blocker', 'pids_limit %r is not an integer' % raw)
+            report.add(
+                name,
+                'blocker',
+                'pids_limit %s is not an integer' % gap_repr(raw, report.secret_values),
+            )
 
     if 'command' in spec:
         command = _emit_command_list(name, 'command', spec['command'], report, ctx)
@@ -671,7 +733,11 @@ def translate_service(name, spec, ctx, report):
         report.add(name, 'deviation', "restart 'always' becomes 'unless-stopped'")
         restart = 'unless-stopped'
     if restart not in profiles.RESTART:
-        report.add(name, 'blocker', 'restart policy %r is not supported' % restart)
+        report.add(
+            name,
+            'blocker',
+            'restart policy %s is not supported' % gap_repr(restart, report.secret_values),
+        )
     entry['restart'] = restart
     if 'stop_grace_period' in spec:
         grace = expand(spec['stop_grace_period'], 'stop_grace_period')
@@ -730,7 +796,11 @@ def translate_service(name, spec, ctx, report):
     entry['ports'] = []
     for item in raw_ports:
         if isinstance(item, bool) or item is None:
-            report.add(name, 'blocker', 'unsupported port mapping %r' % (item,))
+            report.add(
+                name,
+                'blocker',
+                'unsupported port mapping %s' % gap_repr(item, report.secret_values),
+            )
             continue
         if isinstance(item, (int, float)):
             port = text(item)
@@ -746,15 +816,27 @@ def translate_service(name, spec, ctx, report):
                 target = expand(target, 'port target')
                 port = '%s:%s:%s' % (host_ip, published, target)
             else:
-                report.add(name, 'blocker', 'unsupported port mapping %r' % (item,))
+                report.add(
+                    name,
+                    'blocker',
+                    'unsupported port mapping %s' % gap_repr(item, report.secret_values),
+                )
                 continue
         else:
-            report.add(name, 'blocker', 'unsupported port mapping %r' % (item,))
+            report.add(
+                name,
+                'blocker',
+                'unsupported port mapping %s' % gap_repr(item, report.secret_values),
+            )
             continue
         entry['ports'].append(text(port))
     for port in entry['ports']:
         if not profiles.LOOPBACK_PORT.fullmatch(port):
-            report.add(name, 'blocker', 'port %r is not a 127.0.0.1 binding' % port)
+            report.add(
+                name,
+                'blocker',
+                'port %s is not a 127.0.0.1 binding' % gap_repr(port, report.secret_values),
+            )
 
     depends = _depends_names(spec)
     if depends:
