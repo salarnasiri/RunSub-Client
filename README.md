@@ -83,8 +83,12 @@ to load anything other than `runsub.yaml`. Conformance fixtures live under
 `--prompts` to print bodies). The worker applies agents/schedules under the local
 `repo/*` SQLite namespace and keeps last-good on invalid yaml; sync, which has no
 repository mount, reports the resulting `manifestSha`.
-An optional offline `compose_import` helper can report digest gaps without reading env
-values; it does not discover projects.
+Optional offline Compose helpers (PyYAML, not a runtime dependency): thin
+`compose_import` digest/gap notes, and full `compose-parity` /
+`init --from-compose --full` which translate volumes, ports, healthchecks, and
+env file paths into a `services.json` candidate. Gap reports list missing fields
+and env **names** only — never secret values — and never emit docker.sock /
+deploy-socket services (Phase 3).
 
 ## Website control
 

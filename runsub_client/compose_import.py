@@ -105,11 +105,54 @@ def gap_report(compose: dict, digests: dict[str, str] | None = None) -> dict:
     }
 
 
-def load_compose_gap(path, digests_path=None) -> dict:
+def normalize_compose_mapping_keys(obj, *, parent_key=None):
+    """Stringify bool/int/float mapping keys; leave boolean *values* intact.
+
+    PyYAML turns ``ON: public`` into ``{True: …}``. Compose treats keys as strings, but
+    field values like ``read_only: false`` must remain real booleans.
+
+    Integer/float keys under ``services`` are preserved so callers can reject non-string
+    service names (YAML ``123:``) instead of silently coercing them to ``"123"``.
+    """
+    if isinstance(obj, list):
+        return [normalize_compose_mapping_keys(item, parent_key=None) for item in obj]
+    if isinstance(obj, dict):
+        out = {}
+        for key, value in obj.items():
+            if isinstance(key, bool):
+                # Prefer ON/OFF — the common Compose env-key spellings that become bools.
+                new_key = 'ON' if key else 'OFF'
+            elif parent_key == 'services' and isinstance(key, (int, float)):
+                new_key = key
+            elif isinstance(key, (int, float)):
+                new_key = str(key)
+            else:
+                new_key = key
+            child_parent = key if isinstance(key, str) else None
+            out[new_key] = normalize_compose_mapping_keys(value, parent_key=child_parent)
+        return out
+    return obj
+
+
+def load_compose_yaml(path) -> dict:
+    """Load Compose YAML without echoing secret-bearing source lines on parse failure."""
     yaml = _require_yaml()
-    compose = yaml.safe_load(Path(path).read_text(encoding='utf-8'))
+    compose_path = Path(path)
+    try:
+        source = compose_path.read_text(encoding='utf-8')
+    except OSError as error:
+        raise ComposeImportError('compose file could not be read') from error
+    try:
+        compose = yaml.safe_load(source)
+    except yaml.YAMLError:
+        raise ComposeImportError('compose file could not be parsed (YAML syntax error)') from None
     if not isinstance(compose, dict):
         raise ComposeImportError('compose file must be a mapping')
+    return normalize_compose_mapping_keys(compose)
+
+
+def load_compose_gap(path, digests_path=None) -> dict:
+    compose = load_compose_yaml(path)
     digests = {}
     if digests_path:
         digests = json.loads(Path(digests_path).read_text(encoding='utf-8'))
