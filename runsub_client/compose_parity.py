@@ -33,6 +33,8 @@ HANDLED = {
 SIMPLE_DURATION = re.compile(r'^[1-9][0-9]{0,3}[sm]$')
 # Operator group may be None (${NAME}) or '-' / '?' (${NAME:-x} / ${NAME:?msg}).
 REFERENCE = re.compile(r'\$\{([A-Za-z_][A-Za-z0-9_]*)(?::?([-?])([^}]*))?\}')
+# Like REFERENCE but also matches $$ so expand can preserve unresolved ${NAME} placeholders.
+EXPAND_REF = re.compile(r'\$\$|\$\{([A-Za-z_][A-Za-z0-9_]*)(?::?([-?])([^}]*))?\}')
 DEFAULT_PROJECT_ID = '00000000-0000-4000-8000-000000000001'
 
 
@@ -101,6 +103,45 @@ def strip_literal_defaults(value: str) -> tuple[str, bool]:
         return match.group(0)
 
     return REFERENCE.sub(replacer, value), changed
+
+
+def redact_literal_defaults(value, report, service, label) -> str:
+    """Strip ${:-literal} defaults from any emitted string field; never echo the literal."""
+    sanitized, stripped = strip_literal_defaults(text(value))
+    if stripped:
+        report.add(
+            service,
+            'blocker',
+            '%s had literal ${:-} default(s) redacted to names-only; keep secret defaults out of compose'
+            % label,
+        )
+    return sanitized
+
+
+def expand_public(raw, lookup):
+    """Expand only resolved public values; keep unresolved refs as ${NAME} (never insert :- defaults)."""
+    def replacer(match):
+        if match.group(0) == '$$':
+            return '$'
+        name, operator, _argument = match.group(1), match.group(2), match.group(3)
+        found = lookup(name)
+        if operator == '?':
+            if not found:
+                raise ValueError('Required variable %s is not set' % name)
+            return found
+        if found:
+            return found
+        return '${%s}' % name
+
+    return EXPAND_REF.sub(replacer, raw)
+
+
+def is_docker_socket_path(path) -> bool:
+    """True when a bind source or target is a Docker engine socket path."""
+    if not path:
+        return False
+    text_path = text(path)
+    return text_path in profiles.SOCKETS or text_path.endswith('/docker.sock') or text_path == 'docker.sock'
 
 
 def duration(value, report, service, label):
@@ -174,11 +215,11 @@ def translate_health(name, health, entry, report):
         return
     test = health.get('test')
     if isinstance(test, str):
-        command = ['sh', '-c', test]
+        command = ['sh', '-c', redact_literal_defaults(test, report, name, 'healthcheck')]
     elif test and test[0] == 'CMD':
-        command = [text(item) for item in test[1:]]
+        command = [redact_literal_defaults(item, report, name, 'healthcheck') for item in test[1:]]
     elif test and test[0] == 'CMD-SHELL':
-        command = ['sh', '-c', text(test[1])]
+        command = ['sh', '-c', redact_literal_defaults(test[1], report, name, 'healthcheck')]
     else:
         report.add(name, 'blocker', 'unsupported healthcheck test %r' % (test,))
         return
@@ -207,9 +248,17 @@ def translate_volume(name, item, entry, ctx, report, expand):
     if not source or not target:
         report.add(name, 'blocker', 'anonymous or malformed volume %r' % (item,))
         return
+    # Phase 3: socket if source OR target is the engine socket (e.g. ./engine.sock:/var/run/docker.sock).
+    if is_docker_socket_path(source) or is_docker_socket_path(target):
+        entry['_socket'] = True
+        report.add(
+            name,
+            'blocker',
+            'Docker socket mounts are rejected (Phase 3 deploy primitive; not emitted)',
+        )
+        return
     source = expand(source, 'volume source')
-    if source.endswith('docker.sock') or source in profiles.SOCKETS:
-        # Phase 3: never emit docker_socket / deploy-socket services.
+    if is_docker_socket_path(source) or is_docker_socket_path(target):
         entry['_socket'] = True
         report.add(
             name,
@@ -255,11 +304,13 @@ def _emit_command_list(name, label, value, report):
         report.add(name, 'blocker', '%s is null' % label)
         return None
     if isinstance(value, str):
-        return shlex.split(value)
-    if isinstance(value, list):
-        return [text(item) for item in value]
-    report.add(name, 'blocker', '%s must be a string or list' % label)
-    return None
+        items = shlex.split(value)
+    elif isinstance(value, list):
+        items = [text(item) for item in value]
+    else:
+        report.add(name, 'blocker', '%s must be a string or list' % label)
+        return None
+    return [redact_literal_defaults(item, report, name, label) for item in items]
 
 
 def translate_service(name, spec, ctx, report):
@@ -274,7 +325,8 @@ def translate_service(name, spec, ctx, report):
         return None
 
     def expand(value, label, strict=True):
-        raw = text(value)
+        # Strip ${:-literal} before interpolate so Compose defaults never land in emit/gap.
+        raw = redact_literal_defaults(value, report, name, label)
         refs = [match.group(1) for match in REFERENCE.finditer(raw)]
         secret_refs = sorted({ref for ref in refs if ref in ctx['secret_names']})
         if secret_refs:
@@ -287,7 +339,7 @@ def translate_service(name, spec, ctx, report):
             )
             return raw
         try:
-            expanded = envfile.interpolate(raw, ctx['lookup'])
+            expanded = expand_public(raw, ctx['lookup'])
         except ValueError as error:
             if strict:
                 report.add(name, 'blocker', '%s: %s' % (label, error))

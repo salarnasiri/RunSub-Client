@@ -217,6 +217,66 @@ services:
             self.assertNotIn('SECRET_', web['image'])
             self.assertIn('${REDACTED}', web['image'])
 
+    def test_image_and_command_literal_defaults_redacted(self):
+        """P1: :- defaults in image/command must not appear in emit or gap text."""
+        compose = """
+services:
+  web:
+    image: example:${TAG:-SECRET_SENTINEL}
+    command: ["sh", "-c", "echo ${TOKEN:-SECRET_SENTINEL}"]
+"""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / 'compose.yml').write_text(compose, encoding='utf-8')
+            result = run_parity(root / 'compose.yml')
+            blob = json.dumps(result['config']) + json.dumps(gap_dict(result)) + json.dumps(result['findings'])
+            self.assertNotIn('SECRET_SENTINEL', blob)
+            web = result['config']['services'][0]
+            self.assertEqual(web['image'], 'example:${TAG}')
+            self.assertEqual(web['command'], ['sh', '-c', 'echo ${TOKEN}'])
+            self.assertTrue(
+                any(item['severity'] == 'blocker' and 'literal ${:-}' in item['message'] for item in result['findings']),
+            )
+
+    def test_destination_docker_socket_bind_omitted(self):
+        """Socket target /var/run/docker.sock must block even when source is not named docker.sock."""
+        digest = 'sha256:' + 'e' * 64
+        short = """
+services:
+  eng:
+    image: x:1@%s
+    volumes:
+      - ./engine.sock:/var/run/docker.sock
+""" % digest
+        long = """
+services:
+  eng:
+    image: x:1@%s
+    volumes:
+      - type: bind
+        source: ./proxy.sock
+        target: /run/docker.sock
+""" % digest
+        for compose in (short, long):
+            with tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                (root / 'compose.yml').write_text(compose, encoding='utf-8')
+                (root / 'engine.sock').write_text('', encoding='utf-8')
+                (root / 'proxy.sock').write_text('', encoding='utf-8')
+                result = run_parity(root / 'compose.yml')
+                self.assertEqual(result['config']['services'], [])
+                self.assertTrue(
+                    any(
+                        item['service'] == 'eng' and item['severity'] == 'blocker' and 'socket' in item['message'].lower()
+                        for item in result['findings']
+                    ),
+                )
+                # Also via init --full emit path.
+                from runsub_client.compose_bootstrap import init_from_compose
+                drafted = init_from_compose(root / 'compose.yml', full=True)
+                self.assertEqual(drafted['services_json']['services'], [])
+                self.assertNotIn('docker.sock', json.dumps(drafted['services_json']))
+
     def test_mixed_reference_operators_do_not_crash_env_parity(self):
         """P2: mixed ${NAME} and ${NAME:-default} must not TypeError on sort."""
         compose = """
