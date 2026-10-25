@@ -364,30 +364,31 @@ class Supervisor:
     def deploy_lock_path(self):
         return self.state.path+'.deploy.lock'
 
-    def _deploy_lock_held(self):
-        """Non-blocking probe: True when another open holds the exclusive deploy lock."""
-        with open(self.deploy_lock_path(),'w') as handle:
-            try:
-                fcntl.flock(handle,fcntl.LOCK_EX|fcntl.LOCK_NB)
-            except BlockingIOError:
-                return True
-            fcntl.flock(handle,fcntl.LOCK_UN)
-            return False
-
     def deploy_status(self):
         with self.state.db() as db:
             row=db.execute('SELECT status,updated_at,detail FROM deploy_state WHERE id=1').fetchone()
         if not row:
             return {'status':'idle','updated_at':None,'detail':''}
         status,updated_at,detail=row[0],row[1],row[2] or ''
-        # Crash left SQLite busy while the file lock is free → recover on read.
-        if status=='busy' and not self._deploy_lock_held():
-            detail='stale busy cleared after crash'
-            self._set_deploy_status('failed',detail)
-            with self.state.db() as db:
-                row=db.execute('SELECT status,updated_at,detail FROM deploy_state WHERE id=1').fetchone()
-            return {'status':row[0],'updated_at':row[1],'detail':row[2] or ''}
-        return {'status':status,'updated_at':updated_at,'detail':detail}
+        if status!='busy':
+            return {'status':status,'updated_at':updated_at,'detail':detail}
+        # Hold the lock across recheck+write so we never overwrite a live deploy's busy.
+        # DeployBusy → another holder is active; report busy without writing.
+        try:
+            with self._exclusive_deploy_lock():
+                with self.state.db() as db:
+                    row=db.execute('SELECT status,updated_at,detail FROM deploy_state WHERE id=1').fetchone()
+                if not row:
+                    return {'status':'idle','updated_at':None,'detail':''}
+                if row[0]!='busy':
+                    return {'status':row[0],'updated_at':row[1],'detail':row[2] or ''}
+                detail='stale busy cleared after crash'
+                self._set_deploy_status('failed',detail)
+                with self.state.db() as db:
+                    row=db.execute('SELECT status,updated_at,detail FROM deploy_state WHERE id=1').fetchone()
+                return {'status':row[0],'updated_at':row[1],'detail':row[2] or ''}
+        except DeployBusy:
+            return {'status':'busy','updated_at':updated_at,'detail':detail}
 
     def _set_deploy_status(self,status,detail=''):
         if status not in DEPLOY_STATUSES:
@@ -434,8 +435,12 @@ class Supervisor:
             )
 
     def _rollback_switched(self,names,snapshots,outcomes):
+        """Restore each switched sibling; never abort the rest on one failure."""
         for prior in reversed(list(names)):
-            restored=self._restore_service_good(snapshots.get(prior))
+            try:
+                restored=self._restore_service_good(snapshots.get(prior))
+            except Exception:
+                restored=False
             outcomes.append(('rollback',prior,restored))
 
     def _restore_service_good(self,definition):
@@ -509,9 +514,11 @@ class Supervisor:
                     ok=self.deploy(service)
                     outcomes.append(('deploy',name,ok))
                     if not ok:
-                        self._rollback_switched(switched,snapshots,outcomes)
                         detail='health-gated deploy failed for '+name
-                        self._set_deploy_status('failed',detail)
+                        try:
+                            self._rollback_switched(switched,snapshots,outcomes)
+                        finally:
+                            self._set_deploy_status('failed',detail)
                         return {'ok':False,'status':'failed','outcomes':outcomes,'detail':detail}
                     switched.append(name)
                     in_flight=None
@@ -529,11 +536,15 @@ class Supervisor:
                 if in_flight and in_flight not in rollback_names:
                     rollback_names.append(in_flight)
                     outcomes.append(('deploy',in_flight,False))
-                if rollback_names:
-                    self._rollback_switched(rollback_names,snapshots,outcomes)
                 detail=str(error)[:200]
+                try:
+                    if rollback_names:
+                        self._rollback_switched(rollback_names,snapshots,outcomes)
+                except Exception:
+                    pass  # per-sibling failures already recorded; never block status clear
+                # Always clear busy even if rollback raised (do not rely on bare raise).
                 self._set_deploy_status('failed',detail)
-                raise
+                raise error
 
     def _persist_status(self):
         with self.state.db() as db:

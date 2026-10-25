@@ -267,6 +267,74 @@ class DeployProjectTests(unittest.TestCase):
         self.assertIn('stale busy', status['detail'])
         self.assertEqual(s.deploy_status()['status'], 'failed')
 
+    def test_deploy_status_does_not_overwrite_live_busy(self):
+        """P2: lock held by live deploy → report busy; do not write failed."""
+        s, _ = self._supervisor([service(name='db')])
+        s._set_deploy_status('busy', 'live-deploy')
+        with open(s.deploy_lock_path(), 'w') as held:
+            fcntl.flock(held, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            status = s.deploy_status()
+            self.assertEqual(status['status'], 'busy')
+            self.assertEqual(status['detail'], 'live-deploy')
+        with self.state.db() as db:
+            row = db.execute('SELECT status,detail FROM deploy_state WHERE id=1').fetchone()
+        self.assertEqual(row[0], 'busy')
+        self.assertEqual(row[1], 'live-deploy')
+
+    def test_rollback_continues_after_one_restore_exception(self):
+        """P1: one restore raise must not skip remaining siblings; status → failed."""
+        services = [
+            service(name='web', depends_on=['api'], image=IMAGE_C),
+            service(name='api', depends_on=['db'], image=IMAGE_B),
+            service(name='db', image=IMAGE_A),
+        ]
+        s, _ = self._supervisor(services)
+        old_db = service(name='db', image=IMAGE_A)
+        old_api = service(name='api', depends_on=['db'], image=IMAGE_B)
+        with self.state.db() as db:
+            db.execute('INSERT INTO service_good VALUES(?,?)', ('db', json.dumps(old_db)))
+            db.execute('INSERT INTO service_good VALUES(?,?)', ('api', json.dumps(old_api)))
+        s.network_and_volumes = Mock()
+        s.image_ready = Mock(return_value=True)
+        s.deploy = Mock(side_effect=[True, True, False])
+        attempted = []
+
+        def restore(definition):
+            name = definition['name'] if definition else None
+            attempted.append(name)
+            if name == 'api':
+                raise ValueError('foreign labels on restore')
+            return True
+
+        s._restore_service_good = restore
+        s._persist_status = Mock()
+        result = s.deploy_project()
+        self.assertFalse(result['ok'])
+        self.assertEqual(attempted, ['api', 'db'])
+        self.assertIn(('rollback', 'api', False), result['outcomes'])
+        self.assertIn(('rollback', 'db', True), result['outcomes'])
+        self.assertEqual(s.deploy_status()['status'], 'failed')
+
+    def test_exception_path_sets_failed_even_if_rollback_raises(self):
+        """P1: SQLite must not stay busy when rollback itself explodes."""
+        services = [
+            service(name='web', depends_on=['db'], image=IMAGE_C),
+            service(name='db', image=IMAGE_A),
+        ]
+        s, _ = self._supervisor(services)
+        old_db = service(name='db', image=IMAGE_A)
+        with self.state.db() as db:
+            db.execute('INSERT INTO service_good VALUES(?,?)', ('db', json.dumps(old_db)))
+        s.network_and_volumes = Mock()
+        s.image_ready = Mock(return_value=True)
+        s.deploy = Mock(side_effect=[True, RuntimeError('docker timeout')])
+        # Bypass per-sibling catch to force outer finally to clear busy.
+        s._rollback_switched = Mock(side_effect=RuntimeError('rollback boom'))
+        s._persist_status = Mock()
+        with self.assertRaisesRegex(RuntimeError, 'docker timeout'):
+            s.deploy_project()
+        self.assertEqual(s.deploy_status()['status'], 'failed')
+
 
 if __name__ == '__main__':
     unittest.main()
