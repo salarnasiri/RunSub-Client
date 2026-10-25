@@ -456,13 +456,25 @@ def iter_compose_env_file_paths(compose, project_dir):
             yield full
 
 
+def _leading_env_quote(text: str):
+    """Return opening ``"`` / ``'`` if ``text`` starts with one; else None.
+
+    Important: do not use ``text[:1] in "\\"'"`` — the empty string is a substring
+    of every string in Python, so ``TOKEN=`` / whitespace-only values would look
+    quoted and then ``text[0]`` raises IndexError.
+    """
+    if text.startswith('"') or text.startswith("'"):
+        return text[0]
+    return None
+
+
 def _quote_is_closed(text: str, quote: str) -> bool:
     """True when ``text`` starts with ``quote`` and contains a matching closer.
 
     Both double- and single-quoted Compose env values treat ``\\X`` as an escape
     (so ``TOKEN='first\\'value\\n…\\nlast'`` stays open across lines).
     """
-    if not text.startswith(quote):
+    if not quote or not text.startswith(quote):
         return False
     index = 1
     length = len(text)
@@ -553,8 +565,8 @@ def _unquote_secret_value(raw: str):
     the decoded form).
     """
     stripped = raw.strip()
-    if stripped[:1] in '"\'':
-        quote = stripped[0]
+    quote = _leading_env_quote(stripped)
+    if quote:
         index = 1
         length = len(stripped)
         while index < length:
@@ -617,7 +629,7 @@ def _parse_secret_env_text_fail_closed(raw_text: str, path_label: str):
 
         merged = rest
         probe = rest.lstrip()
-        quote = probe[:1] if probe[:1] in '"\'' else None
+        quote = _leading_env_quote(probe)
         if quote and not _quote_is_closed(probe, quote):
             start_number = number
             closed = False
@@ -690,10 +702,9 @@ def _assignment_line_open_quote(line: str):
     if not separator:
         return None
     probe = rest.lstrip()
-    if probe[:1] in '"\'':
-        quote = probe[0]
-        if not _quote_is_closed(probe, quote):
-            return quote
+    quote = _leading_env_quote(probe)
+    if quote and not _quote_is_closed(probe, quote):
+        return quote
     return None
 
 

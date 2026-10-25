@@ -1946,6 +1946,54 @@ services:
             drafted = init_from_compose(root / 'compose.yml', full=True)
             self.assertNotIn(canary, json.dumps(drafted['services_json']) + json.dumps(drafted['gap']))
 
+    def test_empty_secret_assignment_does_not_crash(self):
+        """P1: TOKEN= / TOKEN=   must not IndexError; UTF-8 after OTHER= still scrubs."""
+        digest = 'b' * 64
+        canary = 'CANARY_AUDIT_927461'
+        from runsub_client.compose_bootstrap import init_from_compose
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / 'compose.yml').write_text(
+                """
+services:
+  web:
+    image: nginx:1@sha256:%s
+    env_file: .env.secrets
+    command: ["echo", "hi"]
+""" % digest,
+                encoding='utf-8',
+            )
+            for body in ('TOKEN=\n', 'TOKEN=   \n', 'TOKEN=\t\n'):
+                (root / '.env.secrets').write_text(body, encoding='utf-8')
+                result = run_parity(root / 'compose.yml')
+                self.assertEqual(len(result['config']['services']), 1)
+                loaded = load_parity(root / 'compose.yml', env_files=['.env.secrets'])
+                self.assertEqual(len(loaded['config']['services']), 1)
+                drafted = init_from_compose(root / 'compose.yml', full=True)
+                self.assertEqual(len(drafted['services_json']['services']), 1)
+
+            (root / '.env.secrets').write_bytes(
+                b'OTHER=\nBROKEN=\xff\nTOKEN=%s\n' % canary.encode('utf-8'),
+            )
+            (root / 'compose.yml').write_text(
+                """
+services:
+  web:
+    image: nginx:1@sha256:%s
+    env_file: .env.secrets
+    command: ["echo", "%s"]
+""" % (digest, canary),
+                encoding='utf-8',
+            )
+            result = run_parity(root / 'compose.yml')
+            self.assertNotIn(canary, json.dumps(result['config']) + json.dumps(result['findings']))
+            self.assertEqual(result['config']['services'][0]['command'], ['echo', '${REDACTED}'])
+            loaded = load_parity(root / 'compose.yml', env_files=['.env.secrets'])
+            self.assertNotIn(canary, json.dumps(loaded['config']))
+            drafted = init_from_compose(root / 'compose.yml', full=True)
+            self.assertNotIn(canary, json.dumps(drafted['services_json']))
+
 
 if __name__ == '__main__':
     unittest.main()
