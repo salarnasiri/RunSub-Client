@@ -403,16 +403,20 @@ class Supervisor:
             )
 
     @contextmanager
-    def _exclusive_deploy_lock(self):
-        with open(self.deploy_lock_path(),'w') as handle:
+    def _exclusive_deploy_lock(self,handle=None):
+        # Optional pre-held handle lets the loopback API reserve the lock before 202.
+        if handle is not None:
+            yield handle
+            return
+        with open(self.deploy_lock_path(),'w') as owned:
             try:
-                fcntl.flock(handle,fcntl.LOCK_EX|fcntl.LOCK_NB)
+                fcntl.flock(owned,fcntl.LOCK_EX|fcntl.LOCK_NB)
             except BlockingIOError as error:
                 raise DeployBusy('Project deploy already running') from error
             try:
-                yield
+                yield owned
             finally:
-                fcntl.flock(handle,fcntl.LOCK_UN)
+                fcntl.flock(owned,fcntl.LOCK_UN)
 
     def _ordered_services(self):
         by_name={service['name']:service for service in self.services}
@@ -457,14 +461,8 @@ class Supervisor:
         self._save_service_good(definition)
         return True
 
-    def deploy_project(self,names=None,skip=None,*,pull=None):
-        """Pull digest-pinned images and recreate this project's labelled services.
-
-        Walks enabled services in depends_on order (optional allowlist / skip list),
-        health-gates each recreate, and on mid-batch failure rolls already-switched
-        services back to their pre-deploy service_good snapshots. Status is
-        idle/busy/failed with an exclusive file lock (crash clears stale busy).
-        """
+    def validate_deploy_args(self,names=None,skip=None):
+        """Refuse wrap observe and bad allowlists before any deploy lock/status change."""
         if self.wrap and not self.wrap.get('mutate',False):
             raise ValueError('Wrap observe mode refuses to deploy containers')
         known={service['name'] for service in self.services}
@@ -479,7 +477,19 @@ class Supervisor:
                 raise ValueError('Unknown service')
         else:
             name_set=None
-        with self._exclusive_deploy_lock():
+        return name_set,skip_set
+
+    def deploy_project(self,names=None,skip=None,*,pull=None,lock_handle=None):
+        """Pull digest-pinned images and recreate this project's labelled services.
+
+        Walks enabled services in depends_on order (optional allowlist / skip list),
+        health-gates each recreate, and on mid-batch failure rolls already-switched
+        services back to their pre-deploy service_good snapshots. Status is
+        idle/busy/failed with an exclusive file lock (crash clears stale busy).
+        Pass lock_handle when the caller already holds the deploy lock (HTTP 202 path).
+        """
+        name_set,skip_set=self.validate_deploy_args(names=names,skip=skip)
+        with self._exclusive_deploy_lock(handle=lock_handle):
             current=self.deploy_status()
             if current['status']=='busy':
                 # Holding the lock ourselves: deploy_status will not auto-clear.

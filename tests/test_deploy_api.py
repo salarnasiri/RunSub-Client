@@ -1,4 +1,5 @@
 """Phase 3 loopback deploy API: auth fail-closed, busy 409, async 202 (mocked)."""
+import fcntl
 import json
 import tempfile
 import threading
@@ -18,7 +19,7 @@ from runsub_client.deploy_api import (
     secret_matches,
 )
 from runsub_client.state import State
-from runsub_client.supervisor import Supervisor
+from runsub_client.supervisor import DeployBusy, Supervisor
 
 P = '11111111-1111-4111-8111-111111111111'
 IMAGE = 'registry.example/web@sha256:' + 'a' * 64
@@ -38,9 +39,26 @@ def service(name='web', **patch):
 
 class SecretHelpersTests(unittest.TestCase):
     def test_require_secret_fail_closed(self):
-        for weak in (None, '', '  ', 'changeme', 'CHANGEME', 'secret', 'password', 'deploy'):
+        weak = [
+            None,
+            '',
+            '  ',
+            'changeme',
+            'CHANGEME',
+            'secret',
+            'password',
+            'deploy',
+            'x',
+            '1',
+            '123456',
+            'short',
+            '1234567890123456',  # digit-only
+            'aaaaaaaaaaaaaaaa',  # low unique alphabet
+            'abababababababab',  # only 2 unique chars
+        ]
+        for value in weak:
             with self.assertRaises(DeployApiConfigError):
-                require_secret(weak)
+                require_secret(value)
         self.assertEqual(require_secret('  good-enough-secret  '), 'good-enough-secret')
 
     def test_secret_matches_constant_time_shape(self):
@@ -98,6 +116,15 @@ class DeployApiServerTests(unittest.TestCase):
         self.thread = threading.Thread(target=self.httpd.serve_forever, daemon=True)
         self.thread.start()
 
+    def _wait_accept_free(self, timeout=2.0):
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            if self.api._accept.acquire(blocking=False):
+                self.api._accept.release()
+                return
+            time.sleep(0.01)
+        self.fail('accept lock did not release')
+
     def _request(self, method, path, body=None, secret=SECRET, headers=None):
         conn = HTTPConnection(DEFAULT_HOST, self.port, timeout=5)
         hdrs = dict(headers or {})
@@ -125,6 +152,8 @@ class DeployApiServerTests(unittest.TestCase):
     def test_serve_forever_fail_closed_without_secret(self):
         with self.assertRaises(DeployApiConfigError):
             DeployApiServer(self.supervisor, '', port=1)
+        with self.assertRaises(DeployApiConfigError):
+            DeployApiServer(self.supervisor, 'x', port=1)
 
     def test_auth_missing_or_wrong_secret_is_401(self):
         self.api.try_accept_deploy = Mock(return_value='accepted')
@@ -154,6 +183,7 @@ class DeployApiServerTests(unittest.TestCase):
             started.set()
             self.assertEqual(kwargs.get('pull'), True)
             self.assertEqual(kwargs.get('names'), ['web'])
+            self.assertIn('lock_handle', kwargs)
             finished.wait(timeout=2)
             return {'ok': True, 'status': 'idle', 'outcomes': [], 'detail': ''}
 
@@ -168,36 +198,92 @@ class DeployApiServerTests(unittest.TestCase):
         self.assertTrue(body['ok'])
         self.assertTrue(body['accepted'])
         self.assertTrue(started.wait(timeout=2))
-        # Second POST while first still "in flight" (accept lock held) → 409
+        # Second POST while first still in flight → 409
         status2, body2 = self._request('POST', '/v1/deploy', body={})
         self.assertEqual(status2, 409)
         finished.set()
-        # Wait for accept lock release
-        deadline = time.monotonic() + 2
-        while time.monotonic() < deadline:
-            if self.api._accept.acquire(blocking=False):
-                self.api._accept.release()
-                break
-            time.sleep(0.01)
+        self._wait_accept_free()
         self.supervisor.deploy_project.assert_called()
+
+    def test_accept_holds_lock_before_worker_runs(self):
+        started = threading.Event()
+        finished = threading.Event()
+        held_before_run = []
+
+        def fake_deploy(**kwargs):
+            handle = kwargs.get('lock_handle')
+            self.assertIsNotNone(handle)
+            with open(self.supervisor.deploy_lock_path(), 'w') as other:
+                try:
+                    fcntl.flock(other, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    held_before_run.append(False)
+                    fcntl.flock(other, fcntl.LOCK_UN)
+                except BlockingIOError:
+                    held_before_run.append(True)
+            started.set()
+            finished.wait(timeout=2)
+            return {'ok': True, 'status': 'idle', 'outcomes': [], 'detail': ''}
+
+        self.supervisor.deploy_project = Mock(side_effect=fake_deploy)
+        outcome = self.api.try_accept_deploy({'pull': True})
+        self.assertEqual(outcome, 'accepted')
+        self.assertTrue(started.wait(timeout=2))
+        self.assertEqual(held_before_run, [True])
+        finished.set()
+        self._wait_accept_free()
+
+    def test_deploy_busy_after_accept_marks_failed_not_idle_ok(self):
+        self.supervisor.deploy_project = Mock(side_effect=DeployBusy('contended'))
+        self.assertEqual(self.api.try_accept_deploy({}), 'accepted')
+        self._wait_accept_free()
+        payload = self.api.status_payload()
+        self.assertEqual(payload['status'], 'failed')
+        self.assertFalse(payload['ok'])
+        self.assertIn('deploy_already_running', payload.get('detail', ''))
+
+    def test_empty_names_is_400_not_202(self):
+        self.supervisor.deploy_project = Mock()
+        self._start()
+        status, body = self._request('POST', '/v1/deploy', body={'names': []})
+        self.assertEqual(status, 400)
+        self.assertIn('Empty', body['error'])
+        self.supervisor.deploy_project.assert_not_called()
+        status, body = self._request('GET', '/v1/deploy/status')
+        self.assertEqual(status, 200)
+        self.assertEqual(body['status'], 'idle')
+        self.assertTrue(body['ok'])
+
+    def test_unknown_names_and_wrap_refuse_are_400(self):
+        self.supervisor.deploy_project = Mock()
+        self._start()
+        status, body = self._request('POST', '/v1/deploy', body={'names': ['nope']})
+        self.assertEqual(status, 400)
+        self.assertIn('Unknown', body['error'])
+
+        wrap_cfg = {
+            'project_id': P,
+            'project_root': str(self.root),
+            'services': [service()],
+            'wrap': {'compose_project': 'demo', 'mutate': False},
+        }
+        wrap_supervisor = Supervisor(wrap_cfg, self.state, process_env={})
+        wrap_api = DeployApiServer(wrap_supervisor, SECRET, port=0)
+        with self.assertRaisesRegex(ValueError, 'Wrap observe'):
+            wrap_api.validate_options({})
 
     def test_status_endpoint(self):
         self._start()
         status, body = self._request('GET', '/v1/deploy/status')
         self.assertEqual(status, 200)
         self.assertEqual(body['status'], 'idle')
+        self.assertTrue(body['ok'])
 
     def test_try_accept_busy_when_file_lock_held(self):
-        import fcntl
-
         with open(self.supervisor.deploy_lock_path(), 'w') as held:
             fcntl.flock(held, fcntl.LOCK_EX | fcntl.LOCK_NB)
             self.assertEqual(self.api.try_accept_deploy({}), 'busy')
 
     def test_try_accept_busy_when_status_busy_and_lock_held(self):
-        # Simulate live deploy: status busy + file lock held (CLI mid-deploy).
-        import fcntl
-
         self.supervisor._set_deploy_status('busy', 'live')
         with open(self.supervisor.deploy_lock_path(), 'w') as held:
             fcntl.flock(held, fcntl.LOCK_EX | fcntl.LOCK_NB)

@@ -1,12 +1,13 @@
 """Loopback project-scoped HTTP deploy API (Phase 3).
 
-Binds 127.0.0.1 only. Requires a non-empty shared secret (fail-closed). POST
-accepts a deploy asynchronously (202) or reports busy (409). Wraps
-Supervisor.deploy_project — no Docker socket for workloads, no agent access to
-the secret or listen address.
+Binds 127.0.0.1 only. Requires a strong shared secret (fail-closed). POST
+reserves the project deploy lock before returning 202, or reports 409 busy.
+Pre-deploy argument errors are synchronous 4xx. Wraps Supervisor.deploy_project —
+no Docker socket for workloads, no agent access to the secret or listen address.
 """
 from __future__ import annotations
 
+import fcntl
 import json
 import secrets
 import threading
@@ -22,6 +23,8 @@ STATUS_PATH = '/v1/deploy/status'
 SECRET_HEADER = 'x-deploy-secret'
 # Refuse these at serve-time so operators cannot leave a known placeholder live.
 WEAK_SECRETS = frozenset({'', 'changeme', 'secret', 'password', 'deploy'})
+MIN_SECRET_LENGTH = 16
+MIN_SECRET_UNIQUE_CHARS = 6
 MAX_BODY_BYTES = 64 * 1024
 
 
@@ -30,11 +33,27 @@ class DeployApiConfigError(ValueError):
 
 
 def require_secret(secret):
-    """Return the stripped secret or raise DeployApiConfigError (fail-closed)."""
+    """Return the stripped secret or raise DeployApiConfigError (fail-closed).
+
+    Rejects unset/placeholder values, short strings, digit-only values, and
+    low-alphabet secrets (e.g. ``x``, ``1``, ``123456``, ``aaaaaaaaaaaaaaaa``).
+    """
     value = '' if secret is None else str(secret).strip()
     if not value or value.lower() in WEAK_SECRETS:
         raise DeployApiConfigError(
             'RUNSUB_DEPLOY_API_SECRET is unset or weak; refusing to listen (fail closed)'
+        )
+    if len(value) < MIN_SECRET_LENGTH:
+        raise DeployApiConfigError(
+            'RUNSUB_DEPLOY_API_SECRET is too short; refusing to listen (fail closed)'
+        )
+    if value.isdigit():
+        raise DeployApiConfigError(
+            'RUNSUB_DEPLOY_API_SECRET must not be digit-only; refusing to listen (fail closed)'
+        )
+    if len(set(value)) < MIN_SECRET_UNIQUE_CHARS:
+        raise DeployApiConfigError(
+            'RUNSUB_DEPLOY_API_SECRET has insufficient entropy; refusing to listen (fail closed)'
         )
     return value
 
@@ -105,45 +124,69 @@ class DeployApiServer:
         self._httpd = None
         self._last_error = ''
 
-    def deploy_lock_held(self):
-        """True when another process/thread holds the project deploy file lock."""
-        import fcntl
+    def validate_options(self, options):
+        """Raise ValueError for wrap/empty/unknown allowlists before accepting work."""
+        options = dict(options or {})
+        self.supervisor.validate_deploy_args(
+            names=options.get('names'),
+            skip=options.get('skip'),
+        )
+        if 'pull' in options and options['pull'] is not None and not isinstance(options['pull'], bool):
+            raise ValueError('invalid_pull')
+        return options
 
+    def _record_worker_failure(self, detail):
+        text = (detail or 'deploy_failed')[:200]
+        self._last_error = text
         try:
-            with open(self.supervisor.deploy_lock_path(), 'w') as handle:
-                try:
-                    fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                except BlockingIOError:
-                    return True
-                fcntl.flock(handle, fcntl.LOCK_UN)
-                return False
-        except OSError:
-            return False
+            self.supervisor._set_deploy_status('failed', text)
+        except Exception:
+            pass
 
     def try_accept_deploy(self, options=None):
-        """Start deploy_project in a daemon thread.
+        """Reserve the deploy lock then start deploy_project in a daemon thread.
 
-        Returns ('accepted',) or ('busy',). Does not wait for deploy completion.
+        Returns ``'accepted'`` or ``'busy'``. Raises ValueError for pre-deploy
+        argument errors (caller should map to HTTP 400). Never returns accepted
+        then silently no-ops under lock contention.
         """
-        options = dict(options or {})
+        options = self.validate_options(options)
         if not self._accept.acquire(blocking=False):
             return 'busy'
-        if self.deploy_lock_held():
-            self._accept.release()
-            return 'busy'
-        status = self.supervisor.deploy_status()
-        if status.get('status') == 'busy':
+
+        lock_handle = None
+        try:
+            lock_handle = open(self.supervisor.deploy_lock_path(), 'w')
+            try:
+                fcntl.flock(lock_handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                lock_handle.close()
+                self._accept.release()
+                return 'busy'
+        except OSError:
+            if lock_handle is not None:
+                lock_handle.close()
             self._accept.release()
             return 'busy'
 
         def run():
             try:
-                self.supervisor.deploy_project(**options)
-            except DeployBusy:
-                pass
-            except Exception as error:
-                self._last_error = str(error)[:200]
+                try:
+                    self.supervisor.deploy_project(**options, lock_handle=lock_handle)
+                except DeployBusy:
+                    # Should not happen with a held lock; never leave idle/ok.
+                    self._record_worker_failure('deploy_already_running')
+                except Exception as error:
+                    self._record_worker_failure(str(error))
             finally:
+                try:
+                    fcntl.flock(lock_handle, fcntl.LOCK_UN)
+                except OSError:
+                    pass
+                try:
+                    lock_handle.close()
+                except OSError:
+                    pass
                 self._accept.release()
 
         threading.Thread(target=run, name='runsub-deploy-api', daemon=True).start()
@@ -151,9 +194,22 @@ class DeployApiServer:
 
     def status_payload(self):
         payload = dict(self.supervisor.deploy_status())
-        payload['ok'] = payload.get('status') != 'failed'
-        if self._last_error and payload.get('status') == 'failed' and not payload.get('detail'):
-            payload['detail'] = self._last_error
+        status = payload.get('status')
+        detail = payload.get('detail') or ''
+        if self._last_error and status != 'busy':
+            # Surface worker failures even if a race left SQLite idle.
+            if status != 'failed':
+                status = 'failed'
+            if not detail:
+                detail = self._last_error
+            payload['status'] = status
+            payload['detail'] = detail
+        if status == 'busy':
+            payload['ok'] = True  # in-flight accept is healthy
+        elif status == 'idle' and not self._last_error:
+            payload['ok'] = True
+        else:
+            payload['ok'] = False
         return payload
 
     def make_handler(self):
@@ -209,6 +265,8 @@ class DeployApiServer:
                 try:
                     raw = self._read_body()
                     options = parse_deploy_body(raw)
+                    # Sync validation before accept so empty/unknown names never 202.
+                    api.validate_options(options)
                 except ValueError as error:
                     self._send(400, {'ok': False, 'error': str(error) or 'invalid_json'})
                     return

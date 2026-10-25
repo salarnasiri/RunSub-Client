@@ -241,13 +241,28 @@ this API.
 | `GET` | `/v1/deploy/status` | Local `idle` / `busy` / `failed` JSON; same secret header |
 
 Optional JSON body on `POST`: `names` (string list), `skip` (string list), `pull`
-(boolean). No project inventory or credentials belong in the body.
+(boolean). No project inventory or credentials belong in the body. The secret must
+be at least 16 characters with mixed non-digit alphabet (placeholders and short
+values are refused at listen time).
+
+The API binds **process** `127.0.0.1` only. Host or edge callers on the instance
+must share that loopback namespace with the serve process. Do **not** publish
+`-p 127.0.0.1:9473:9473` into a bridge-network container: Docker forwards to the
+container eth0 address, not container loopback, so host `curl` never reaches the
+listener. Prefer a host process, or Linux Compose `network_mode: host` so
+container `127.0.0.1` is the host loopback.
 
 ```sh
-export RUNSUB_DEPLOY_API_SECRET='a-long-random-value'
+export RUNSUB_DEPLOY_API_SECRET='replace-with-a-long-random-secret'
 # optional: RUNSUB_DEPLOY_API_PORT=9473
-docker compose -f /srv/runsub/your-project/compose.json run --rm -p 127.0.0.1:9473:9473 \
+
+# Host process (reachable at host 127.0.0.1:9473):
+python3 -m runsub_client.daemon --config /srv/runsub/your-project/client.json deploy serve
+
+# Or Compose with host networking (Linux) — still binds 127.0.0.1 only:
+docker compose -f /srv/runsub/your-project/compose.json run --rm --network host \
   -e RUNSUB_DEPLOY_API_SECRET services deploy serve
+
 curl -sS -X POST http://127.0.0.1:9473/v1/deploy \
   -H "x-deploy-secret: $RUNSUB_DEPLOY_API_SECRET" \
   -H 'Content-Type: application/json' \
