@@ -122,6 +122,11 @@ def main(argv=None):
     init.add_argument('--from-compose', dest='compose', type=Path, help='Docker Compose file to draft from')
     init.add_argument('--out', type=Path, help='Write drafts here (required to emit files)')
     init.add_argument('--digests', type=Path, help='Optional JSON map of image tag → sha256 digest')
+    init.add_argument(
+        '--bind-map',
+        type=Path,
+        help='Optional JSON map of host bind sources → project-relative paths (full parity only)',
+    )
     init.add_argument('--project-name', default=None, help='Project label for runsub.yaml draft')
     init.add_argument(
         '--full',
@@ -137,6 +142,11 @@ def main(argv=None):
     parity.add_argument('--env-file', action='append', default=[], help='Repeatable; later files win (names+interpolation)')
     parity.add_argument('--env-example', action='append', default=[], help='Names-only file that must be covered')
     parity.add_argument('--digests', type=Path, help='JSON map of image tag → sha256 digest')
+    parity.add_argument(
+        '--bind-map',
+        type=Path,
+        help='JSON map of host bind sources → project-relative paths (SSH keys, Docker config, nested checkouts)',
+    )
     parity.add_argument('--agent-services', default='', help='Comma-separated Compose services that use the agent profile')
     parity.add_argument('--emit', type=Path, help='Write translated services.json candidate here (no secret values)')
     parity.add_argument('--json', action='store_true', help='Print full gap JSON on stdout')
@@ -150,6 +160,7 @@ def main(argv=None):
             result = load_parity(
                 args.compose,
                 digests_path=args.digests,
+                bind_map_path=args.bind_map,
                 project_dir=args.project_dir,
                 env_files=args.env_file,
                 env_examples=args.env_example,
@@ -185,6 +196,7 @@ def main(argv=None):
                 args.compose,
                 out_dir=args.out,
                 digests_path=args.digests,
+                bind_map_path=args.bind_map,
                 project_name=args.project_name,
                 full=args.full,
             )

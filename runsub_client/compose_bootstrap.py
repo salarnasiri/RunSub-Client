@@ -69,6 +69,7 @@ def init_from_compose(
     *,
     out_dir: Path | None = None,
     digests_path: Path | None = None,
+    bind_map_path: Path | None = None,
     project_name: str | None = None,
     full: bool = False,
 ) -> dict:
@@ -76,6 +77,7 @@ def init_from_compose(
 
     With full=True, services.json comes from compose_parity (volumes/ports/health/env_files).
     Socket-using services are reported as blockers and omitted (Phase 3).
+    Outside-project binds need ``bind_map_path`` or become blockers (never emitted as host escapes).
     """
     compose_path = Path(compose_path)
     name = project_name or compose_path.stem.replace('-', ' ').replace('_', ' ').title()
@@ -83,6 +85,7 @@ def init_from_compose(
         parity = load_parity(
             compose_path,
             digests_path=str(digests_path) if digests_path else None,
+            bind_map_path=str(bind_map_path) if bind_map_path else None,
             project_dir=compose_path.parent,
         )
         gap = gap_dict(parity)
