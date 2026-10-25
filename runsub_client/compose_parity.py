@@ -65,16 +65,42 @@ def scrub_secrets(value, secret_values):
     return result
 
 
+def scrub_tree(obj, secret_values):
+    """Recursively scrub decoded string leaves (avoids missing JSON-escaped secrets)."""
+    if isinstance(obj, str):
+        return scrub_secrets(obj, secret_values)
+    if isinstance(obj, list):
+        return [scrub_tree(item, secret_values) for item in obj]
+    if isinstance(obj, dict):
+        return {key: scrub_tree(value, secret_values) for key, value in obj.items()}
+    return obj
+
+
 def is_secret_env_path(path) -> bool:
     name = Path(path).name.lower()
     return 'secret' in name
 
 
 def is_reference_expression(value: str) -> bool:
-    """True when value is only ${...} / $$ pieces (no literal secret payload)."""
+    """True when value is only ${...} / $$ pieces (no bare literal outside braces)."""
     remainder = REFERENCE.sub('', value)
     remainder = remainder.replace('$$', '')
     return remainder.strip() == ''
+
+
+def strip_literal_defaults(value: str) -> tuple[str, bool]:
+    """Rewrite ${NAME:-literal} / ${NAME-literal} to ${NAME}. Keep :? error messages."""
+    changed = False
+
+    def replacer(match):
+        nonlocal changed
+        name, operator, argument = match.group(1), match.group(2), match.group(3)
+        if operator == '-' and argument is not None and argument != '':
+            changed = True
+            return '${%s}' % name
+        return match.group(0)
+
+    return REFERENCE.sub(replacer, value), changed
 
 
 def duration(value, report, service, label):
@@ -261,11 +287,21 @@ def translate_service(name, spec, ctx, report):
             )
             return raw
         try:
-            return envfile.interpolate(raw, ctx['lookup'])
+            expanded = envfile.interpolate(raw, ctx['lookup'])
         except ValueError as error:
             if strict:
                 report.add(name, 'blocker', '%s: %s' % (label, error))
             return raw
+        # Public env may reuse a secret file's value (TAG=same as TOKEN); never emit it.
+        scrubbed = scrub_secrets(expanded, ctx['secret_values'])
+        if scrubbed != expanded:
+            report.add(
+                name,
+                'blocker',
+                '%s expands to a value present in secret env files; redacted' % label,
+            )
+            return scrubbed
+        return expanded
 
     entry = {'name': name}
     image = spec.get('image')
@@ -348,16 +384,14 @@ def translate_service(name, spec, ctx, report):
     environment = spec.get('environment', {})
     if isinstance(environment, list):
         environment = dict(item.split('=', 1) if '=' in item else (item, None) for item in environment)
-    # Never copy literal Compose environment values (may be secrets). Keep ${NAME} refs only.
+    # Never copy literal Compose environment values or ${NAME:-literal} defaults (may be secrets).
     entry['env'] = {}
     for key, value in (environment or {}).items():
         if value is None:
             entry['env'][key] = '${%s}' % key
         else:
             raw = text(value)
-            if is_reference_expression(raw):
-                entry['env'][key] = raw
-            else:
+            if not is_reference_expression(raw):
                 entry['env'][key] = '${%s}' % key
                 report.add(
                     name,
@@ -365,6 +399,18 @@ def translate_service(name, spec, ctx, report):
                     'literal environment value for %s redacted to ${%s}; keep values in host env files'
                     % (key, key),
                 )
+            else:
+                sanitized, stripped = strip_literal_defaults(raw)
+                if stripped:
+                    entry['env'][key] = sanitized
+                    report.add(
+                        name,
+                        'blocker',
+                        'literal default in environment for %s redacted to names-only ${}; '
+                        'keep secret defaults out of compose' % key,
+                    )
+                else:
+                    entry['env'][key] = sanitized
         for match in REFERENCE.finditer(entry['env'][key]):
             ctx['referenced'].setdefault(match.group(1), set()).add((name, match.group(2)))
 
@@ -575,20 +621,22 @@ def run_parity(
         'allow_egress': any(item.get('network') == 'egress' for item in services),
         'services': services,
     }
-    # Belt-and-suspenders: scrub any residual secret substrings from emit JSON.
-    config = json.loads(scrub_secrets(json.dumps(config), secret_values))
+    # Scrub decoded string leaves (JSON.dumps substring scrub misses escaped quotes/backslashes).
+    config = scrub_tree(config, secret_values)
     services = config['services']
+    findings = scrub_tree(report.items, secret_values)
     return {
         'project': project,
         'services_translated': [item['name'] for item in services],
         'services': services,
         'config': config,
         'env': env_summary,
-        'findings': report.items,
-        'blockers': len(report.blockers()),
+        'findings': findings,
+        'blockers': len([item for item in findings if item['severity'] == 'blocker']),
         'discovery': False,
         'note': 'Compose parity is offline assistance only; project SoT is runsub.yaml',
     }
+
 
 
 def load_parity(

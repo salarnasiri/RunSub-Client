@@ -167,6 +167,56 @@ services:
                 any('redacted' in item['message'] for item in result['findings'] if item['service'] == 'web'),
             )
 
+    def test_literal_default_in_env_expression_redacted(self):
+        """P1: ${TOKEN:-SECRET_SENTINEL} must not emit the literal default."""
+        compose = """
+services:
+  web:
+    image: nginx:1.27@sha256:%s
+    environment:
+      TOKEN: ${TOKEN:-SECRET_SENTINEL}
+""" % ('a' * 64)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / 'compose.yml').write_text(compose, encoding='utf-8')
+            result = run_parity(root / 'compose.yml')
+            web = result['config']['services'][0]
+            self.assertEqual(web['env']['TOKEN'], '${TOKEN}')
+            blob = json.dumps(result['config']) + json.dumps(gap_dict(result)) + json.dumps(result['findings'])
+            self.assertNotIn('SECRET_SENTINEL', blob)
+            self.assertTrue(
+                any(
+                    item['severity'] == 'blocker' and 'literal default' in item['message']
+                    for item in result['findings']
+                    if item['service'] == 'web'
+                ),
+            )
+
+    def test_json_escaped_secret_scrubbed_from_public_tag_expand(self):
+        """P1: secret value needing JSON escape must not survive public TAG expansion into image."""
+        secret = 'SECRET_"SENTINEL'
+        compose = """
+services:
+  web:
+    image: example:${TAG}
+"""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / 'compose.yml').write_text(compose, encoding='utf-8')
+            (root / '.env.vars').write_text('TAG=%s\n' % secret, encoding='utf-8')
+            (root / '.env.secrets').write_text('TOKEN=%s\n' % secret, encoding='utf-8')
+            result = run_parity(
+                root / 'compose.yml',
+                env_files=[root / '.env.vars', root / '.env.secrets'],
+            )
+            blob = json.dumps(result['config']) + json.dumps(gap_dict(result)) + json.dumps(result['findings'])
+            self.assertNotIn(secret, blob)
+            self.assertNotIn('SECRET_\\"SENTINEL', blob)
+            self.assertNotIn(json.dumps(secret)[1:-1], blob)
+            web = result['config']['services'][0]
+            self.assertNotIn('SECRET_', web['image'])
+            self.assertIn('${REDACTED}', web['image'])
+
     def test_mixed_reference_operators_do_not_crash_env_parity(self):
         """P2: mixed ${NAME} and ${NAME:-default} must not TypeError on sort."""
         compose = """
@@ -185,7 +235,9 @@ services:
             self.assertIsInstance(result['findings'], list)
             web = result['config']['services'][0]
             self.assertEqual(web['env']['A'], '${TOKEN}')
-            self.assertEqual(web['env']['B'], '${TOKEN:-fallback}')
+            # Literal :- defaults are stripped (secret-safe); expression must not crash env_parity.
+            self.assertEqual(web['env']['B'], '${TOKEN}')
+            self.assertNotIn('fallback', json.dumps(result['config']))
 
     def test_null_command_and_numeric_port_are_blockers(self):
         """P2: command: null and ports: [8080] become blockers, not exceptions."""
