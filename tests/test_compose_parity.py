@@ -1626,7 +1626,7 @@ services:
                 self.assertEqual(drafted['blockers'], 0)
 
     def test_network_internal_true_allowed_priority_true_blocked(self):
-        """P2: networks.private.internal: true is valid; priority: true stays a blocker."""
+        """P2: top-level internal: true ok; service-attachment internal/priority blocked."""
         digest = 'b' * 64
         from runsub_client.compose_bootstrap import init_from_compose
 
@@ -1652,6 +1652,28 @@ services:
             drafted = init_from_compose(root / 'compose.yml', full=True)
             self.assertEqual(drafted['blockers'], 0)
 
+            (root / 'svc.yml').write_text(
+                """
+services:
+  web:
+    image: nginx:1@sha256:%s
+    networks:
+      default:
+        internal: true
+""" % digest,
+                encoding='utf-8',
+            )
+            svc = run_parity(root / 'svc.yml')
+            self.assertGreaterEqual(svc['blockers'], 1)
+            self.assertTrue(
+                any(
+                    item['severity'] == 'blocker' and 'internal' in item['message']
+                    for item in svc['findings']
+                ),
+            )
+            loaded_svc = load_parity(root / 'svc.yml')
+            self.assertGreaterEqual(loaded_svc['blockers'], 1)
+
             (root / 'prio.yml').write_text(
                 """
 services:
@@ -1671,6 +1693,142 @@ services:
                     for item in prio['findings']
                 ),
             )
+
+    def test_quoted_escaped_secret_decodes_into_scrub_set(self):
+        """P1: TOKEN='CANARY\\'suffix' registers decoded form; canary must not emit."""
+        digest = 'b' * 64
+        canary = 'CANARY_AUDIT_927461'
+        decoded = canary + "'suffix"
+        from runsub_client.compose_bootstrap import init_from_compose
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / '.env.secrets').write_text(
+                "TOKEN='%s\\'suffix'\n" % canary,
+                encoding='utf-8',
+            )
+            (root / 'compose.yml').write_text(
+                """
+services:
+  web:
+    image: nginx:1@sha256:%s
+    env_file: .env.secrets
+    command: ["echo", "%s"]
+""" % (digest, decoded),
+                encoding='utf-8',
+            )
+            result = run_parity(root / 'compose.yml')
+            blob = json.dumps(result['config']) + json.dumps(result['findings'])
+            self.assertNotIn(canary, blob)
+            self.assertNotIn(decoded, blob)
+            self.assertEqual(result['config']['services'][0]['command'], ['echo', '${REDACTED}'])
+            self.assertGreaterEqual(result['blockers'], 1)
+
+            loaded = load_parity(root / 'compose.yml', env_files=['.env.secrets'])
+            self.assertNotIn(canary, json.dumps(loaded['config']) + json.dumps(loaded['findings']))
+            drafted = init_from_compose(root / 'compose.yml', full=True)
+            self.assertNotIn(canary, json.dumps(drafted['services_json']) + json.dumps(drafted['gap']))
+
+            # Double-quoted \\n escapes register in decoded form too.
+            (root / '.env.secrets').write_text('TOKEN="line1\\nline2"\n', encoding='utf-8')
+            (root / 'nl.yml').write_text(
+                """
+services:
+  web:
+    image: nginx:1@sha256:%s
+    env_file: .env.secrets
+    command: ["echo", "line1\nline2"]
+""" % digest,
+                encoding='utf-8',
+            )
+            nl = run_parity(root / 'nl.yml')
+            self.assertNotIn('line1', json.dumps(nl['config']))
+            self.assertEqual(nl['config']['services'][0]['command'][0], 'echo')
+            self.assertTrue(all('line' not in part for part in nl['config']['services'][0]['command'][1:]))
+
+    def test_utf8_corrupt_line_keeps_later_secrets_for_scrub(self):
+        """P1: corrupt line before TOKEN=canary must not leave canary unscrubbed."""
+        digest = 'b' * 64
+        canary = 'CANARY_AUDIT_927461'
+        from runsub_client.compose_bootstrap import init_from_compose
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / '.env.secrets').write_bytes(
+                b'BROKEN=\xff\n' + ('TOKEN=%s\n' % canary).encode('utf-8'),
+            )
+            (root / 'compose.yml').write_text(
+                """
+services:
+  web:
+    image: nginx:1@sha256:%s
+    env_file: .env.secrets
+    command: ["echo", "%s"]
+""" % (digest, canary),
+                encoding='utf-8',
+            )
+            result = run_parity(root / 'compose.yml')
+            self.assertNotIn(canary, json.dumps(result['config']) + json.dumps(result['findings']))
+            self.assertEqual(result['config']['services'][0]['command'], ['echo', '${REDACTED}'])
+            self.assertTrue(any('invalid UTF-8' in item['message'] for item in result['findings']))
+
+            # CR-only endings with a corrupt middle line.
+            (root / '.env.secrets').write_bytes(
+                b'TOKEN=before\rBROKEN=\xff\rTOKEN=%s\r' % canary.encode('utf-8'),
+            )
+            cr = run_parity(root / 'compose.yml')
+            self.assertNotIn(canary, json.dumps(cr['config']))
+            self.assertEqual(cr['config']['services'][0]['command'], ['echo', '${REDACTED}'])
+
+            loaded = load_parity(root / 'compose.yml', env_files=['.env.secrets'])
+            self.assertNotIn(canary, json.dumps(loaded['config']) + json.dumps(loaded['findings']))
+            drafted = init_from_compose(root / 'compose.yml', full=True)
+            self.assertNotIn(canary, json.dumps(drafted['services_json']) + json.dumps(drafted['gap']))
+
+    def test_null_volume_declaration_is_declared_empty_map(self):
+        """P2: volumes: {store: null} is declared; undeclared volumes are omitted."""
+        digest = 'b' * 64
+        from runsub_client.compose_bootstrap import init_from_compose
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / 'compose.yml').write_text(
+                """
+services:
+  web:
+    image: nginx:1@sha256:%s
+    volumes: [store:/data]
+volumes:
+  store: null
+""" % digest,
+                encoding='utf-8',
+            )
+            result = run_parity(root / 'compose.yml')
+            self.assertEqual(result['blockers'], 0)
+            self.assertEqual(
+                result['config']['services'][0]['volumes'],
+                [{'type': 'volume', 'name': 'store', 'dst': '/data', 'readonly': False}],
+            )
+            loaded = load_parity(root / 'compose.yml')
+            self.assertEqual(loaded['blockers'], 0)
+            drafted = init_from_compose(root / 'compose.yml', full=True)
+            self.assertEqual(drafted['blockers'], 0)
+
+            (root / 'missing.yml').write_text(
+                """
+services:
+  web:
+    image: nginx:1@sha256:%s
+    volumes: [missing:/data]
+""" % digest,
+                encoding='utf-8',
+            )
+            missing = run_parity(root / 'missing.yml')
+            self.assertGreaterEqual(missing['blockers'], 1)
+            self.assertTrue(
+                any('not declared' in item['message'] for item in missing['findings']),
+            )
+            self.assertEqual(missing['config']['services'][0]['volumes'], [])
 
 
 if __name__ == '__main__':

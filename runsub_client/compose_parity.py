@@ -488,12 +488,77 @@ def _register_secret_value_fragments(value: str, values: set[str]) -> None:
             values.add(piece)
 
 
+def _decode_env_escapes(body: str, quote: str):
+    """Decode Compose/godotenv escapes inside a quoted env value body.
+
+    Returns ``(decoded, extra_fragments)``. Extra fragments include prefixes before
+    escaped quotes (so ``CANARY\\'suffix`` also registers ``CANARY`` for scrub) and
+    segments around decoded newlines.
+    """
+    out: list[str] = []
+    extras: list[str] = []
+    index = 0
+    length = len(body)
+    while index < length:
+        char = body[index]
+        if char == '\\' and index + 1 < length:
+            nxt = body[index + 1]
+            if quote == '"':
+                if nxt == 'n':
+                    prefix = ''.join(out)
+                    if prefix:
+                        extras.append(prefix)
+                    out.append('\n')
+                elif nxt == 'r':
+                    out.append('\r')
+                elif nxt == 't':
+                    out.append('\t')
+                elif nxt == '"':
+                    prefix = ''.join(out)
+                    if prefix:
+                        extras.append(prefix)
+                    out.append('"')
+                else:
+                    out.append(nxt)
+            else:
+                # Single-quoted: \\' → ', \\ → \, other \\X → X (Compose env files).
+                if nxt == "'":
+                    prefix = ''.join(out)
+                    if prefix:
+                        extras.append(prefix)
+                    out.append("'")
+                else:
+                    out.append(nxt)
+            index += 2
+            continue
+        out.append(char)
+        index += 1
+    return ''.join(out), extras
+
+
+def _unquote_secret_value(raw: str):
+    """Strip quotes and decode escapes for secret scrub registration.
+
+    Returns ``(decoded_value, undecoded_body_or_None, extra_fragments)``. Undecoded
+    body is set when escapes were present so both forms can scrub (Compose resolves
+    the decoded form).
+    """
+    stripped = raw.strip()
+    if len(stripped) >= 2 and stripped[0] == stripped[-1] and stripped[0] in '"\'':
+        quote = stripped[0]
+        body = stripped[1:-1]
+        decoded, extras = _decode_env_escapes(body, quote)
+        return decoded, (body if body != decoded else None), extras
+    return stripped.split(' #', 1)[0].rstrip(), None, []
+
+
 def _parse_secret_env_text_fail_closed(raw_text: str, path_label: str):
     """Secret env parse: keep prior secrets even when a later line fails.
 
     Supports Compose multiline quoted values (``TOKEN="first\\n…\\nlast"``) so interior
-    lines register for scrub instead of being misread as bare keys. Returns
-    ``(names, values, errors)``. Errors never include file contents. Bare keys
+    lines register for scrub instead of being misread as bare keys. Quoted escapes
+    (``TOKEN='CANARY\\'suffix'``, ``TOKEN="a\\nb"``) register in Compose-decoded form.
+    Returns ``(names, values, errors)``. Errors never include file contents. Bare keys
     (``TOKEN`` with no ``=``) are recorded as blockers for secret files.
     """
     names: set[str] = set()
@@ -553,33 +618,45 @@ def _parse_secret_env_text_fail_closed(raw_text: str, path_label: str):
                 index += 1
                 continue
 
-        value, _literal = envfile._unquote(merged.lstrip() if quote else merged)
+        value, undecoded_body, escape_fragments = _unquote_secret_value(
+            merged.lstrip() if quote else merged,
+        )
         names.add(name)
         if value:
             _register_secret_value_fragments(value, values)
             _cleaned, _stripped, literals = strip_defaults_nested(value)
             values |= {item for item in literals if item}
+        if undecoded_body:
+            _register_secret_value_fragments(undecoded_body, values)
+        for fragment in escape_fragments:
+            _register_secret_value_fragments(fragment, values)
         index += 1
     return names, values, errors
 
 
-def _decode_secret_env_bytes(data: bytes, label: str):
-    """Decode secret env bytes; on UTF-8 errors keep prior valid lines for scrub.
+def _split_env_file_raw_lines(data: bytes) -> list[bytes]:
+    """Split env file bytes on ``\\n``, ``\\r\\n``, or lone ``\\r``."""
+    normalized = data.replace(b'\r\n', b'\n').replace(b'\r', b'\n')
+    return normalized.split(b'\n')
 
-    Returns ``(text, errors)``. A decode failure still yields the UTF-8 prefix so
-    earlier ``TOKEN=canary`` lines remain available for redaction.
+
+def _decode_secret_env_bytes(data: bytes, label: str):
+    """Decode secret env bytes; on UTF-8 errors keep valid lines for scrub.
+
+    Returns ``(text, errors)``. Corrupt lines are skipped so later
+    ``TOKEN=canary`` lines remain available for redaction (and CR-only endings
+    still split correctly).
     """
     try:
         return data.decode('utf-8'), []
     except UnicodeDecodeError:
         lines: list[str] = []
-        for raw_line in data.split(b'\n'):
-            if raw_line.endswith(b'\r'):
-                raw_line = raw_line[:-1]
+        for raw_line in _split_env_file_raw_lines(data):
             try:
                 lines.append(raw_line.decode('utf-8'))
             except UnicodeDecodeError:
-                break
+                # Skip the bad line; continue so subsequent secrets still scrub.
+                continue
         return '\n'.join(lines), [
             'secret env file %s could not be read (invalid UTF-8)' % label,
         ]
@@ -1052,13 +1129,16 @@ def translate_volume(name, item, entry, ctx, report, expand):
             'readonly': readonly,
         })
         return
-    declared = ctx['volumes'].get(source)
-    if declared is None:
+    # YAML ``store: null`` is a declared empty volume map — distinct from absent keys.
+    if source not in ctx['volumes']:
         report.add(
             name,
             'blocker',
             'volume %s is not declared at the top level' % gap_repr(source, report.secret_values),
         )
+        # Fail-closed: do not emit undeclared named volumes.
+        return
+    declared = ctx['volumes'].get(source)
     volume = source
     if isinstance(declared, dict) and declared.get('name') is not None:
         volume = expand(declared['name'], 'volume name')
@@ -1393,16 +1473,9 @@ def translate_service(name, spec, ctx, report):
                 )
                 continue
             if isinstance(net_opts, dict):
+                # Service-attachment options: Compose rejects network-definition bools
+                # (internal/external/…) here — those belong only on top-level networks.
                 for opt_key, opt_val in net_opts.items():
-                    opt_name = opt_key if isinstance(opt_key, str) else text(opt_key)
-                    if opt_name in NETWORK_BOOL_OPTIONS and (
-                        isinstance(opt_val, bool)
-                        or (
-                            isinstance(opt_val, str)
-                            and opt_val.lower() in BOOLISH_SCALARS
-                        )
-                    ):
-                        continue
                     if isinstance(opt_val, bool) or (
                         isinstance(opt_val, str) and opt_val.lower() in BOOLISH_SCALARS
                     ):
