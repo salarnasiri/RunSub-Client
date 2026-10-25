@@ -388,6 +388,10 @@ def main(argv=None):
                 schedules = schedule_report(state)
                 if schedules['schedules']:
                     control.post('schedules', schedules)
+                from .deploy_report import deploy_report
+                deploy = deploy_report(state)
+                if deploy:
+                    control.post('deploy', deploy)
             except Exception:
                 pass  # Network failure cannot stop the independent worker.
             try:

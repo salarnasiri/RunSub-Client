@@ -35,6 +35,11 @@ class State:
                     cursor REAL NOT NULL,enabled INTEGER NOT NULL DEFAULT 1,concurrency TEXT NOT NULL CHECK(concurrency IN('forbid','allow')));
                 CREATE TABLE IF NOT EXISTS service_overrides(name TEXT PRIMARY KEY,enabled INTEGER NOT NULL CHECK(enabled IN(0,1)));
                 CREATE TABLE IF NOT EXISTS service_status(name TEXT PRIMARY KEY,status TEXT NOT NULL,health TEXT NOT NULL);
+                CREATE TABLE IF NOT EXISTS deploy_state(
+                    id INTEGER PRIMARY KEY CHECK(id=1),
+                    status TEXT NOT NULL CHECK(status IN('idle','busy','failed')),
+                    updated_at REAL NOT NULL,
+                    detail TEXT NOT NULL DEFAULT '');
                 CREATE TABLE IF NOT EXISTS cloud_leases(
                     job_id TEXT PRIMARY KEY REFERENCES jobs(id), lease TEXT NOT NULL);
                 CREATE TABLE IF NOT EXISTS control_revision(id INTEGER PRIMARY KEY CHECK(id=1),revision INTEGER NOT NULL);
