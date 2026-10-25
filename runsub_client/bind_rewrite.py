@@ -18,8 +18,18 @@ class BindRewriteError(ValueError):
     """Invalid operator bind map or remap target."""
 
 
+def _expanduser(path) -> Path:
+    """Expand ``~`` / ``~user``; unknown users become BindRewriteError (no traceback)."""
+    try:
+        return Path(path).expanduser()
+    except RuntimeError as error:
+        raise BindRewriteError(
+            'bind map path %r could not expand home directory' % (path,),
+        ) from error
+
+
 def _norm(path) -> Path:
-    return Path(os.path.normpath(str(Path(path).expanduser())))
+    return Path(os.path.normpath(str(_expanduser(path))))
 
 
 def _resolve(path: Path) -> Path:
@@ -64,7 +74,7 @@ def normalize_bind_map(bind_map, project_dir) -> dict:
     normalized = {}
     for key, value in (bind_map or {}).items():
         host = _resolve(_norm(key))
-        target = Path(value).expanduser()
+        target = _expanduser(value)
         if not target.is_absolute():
             target = project_root / target
         target = _resolve(_norm(target))
@@ -132,17 +142,26 @@ def rewrite_bind_source(source, project_dir, bind_map=None):
     Callers format blocker text (and scrub secrets) themselves.
     """
     project_root = _resolve(Path(project_dir))
-    path = Path(source).expanduser()
+    try:
+        path = _expanduser(source)
+    except BindRewriteError:
+        return None, 'expand_error'
     if not path.is_absolute():
         path = project_root / path
-    normalized = _norm(path)
+    try:
+        normalized = _norm(path)
+    except BindRewriteError:
+        return None, 'expand_error'
     fully = _resolve(normalized)
 
     if _under(fully, project_root) or _under(normalized, project_root):
         under = fully if _under(fully, project_root) else normalized
         return str(under), None
 
-    remapped = lookup_bind_remap(source, project_root, bind_map)
+    try:
+        remapped = lookup_bind_remap(source, project_root, bind_map)
+    except BindRewriteError:
+        return None, 'expand_error'
     if remapped is not None:
         remapped_path = _resolve(Path(remapped))
         if not _under(remapped_path, project_root):

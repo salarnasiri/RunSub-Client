@@ -95,6 +95,27 @@ class BindRewriteTests(unittest.TestCase):
             self.assertIsNone(src)
             self.assertEqual(reason, 'unmapped')
 
+    def test_unknown_tilde_user_in_map_key_is_bind_rewrite_error(self):
+        """P2: ~missing_user must not raise uncaught RuntimeError."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve() / 'proj'
+            root.mkdir()
+            missing = '~__runsub_judge_missing_user__/keys'
+            with self.assertRaises(BindRewriteError) as ctx:
+                normalize_bind_map({missing: 'secrets/ssh'}, root)
+            self.assertIn('home directory', str(ctx.exception).lower())
+
+    def test_unknown_tilde_user_in_map_target_is_bind_rewrite_error(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve() / 'proj'
+            root.mkdir()
+            outside = Path(tmp).resolve() / 'host-keys'
+            outside.mkdir()
+            missing = '~__runsub_judge_missing_user__/dest'
+            with self.assertRaises(BindRewriteError) as ctx:
+                normalize_bind_map({str(outside): missing}, root)
+            self.assertIn('home directory', str(ctx.exception).lower())
+
 
 if __name__ == '__main__':
     unittest.main()

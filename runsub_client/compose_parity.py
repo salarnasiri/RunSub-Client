@@ -1232,12 +1232,34 @@ def translate_volume(name, item, entry, ctx, report, expand):
                 % gap_repr(source, report.secret_values),
             )
             return
+        if reason == 'expand_error':
+            report.add(
+                name,
+                'blocker',
+                'bind source %s could not expand home directory'
+                % gap_repr(source, report.secret_values),
+            )
+            return
         if reason == 'map_escape' or not src:
             report.add(
                 name,
                 'blocker',
                 'bind map for %s resolves outside the project root'
                 % gap_repr(source, report.secret_values),
+            )
+            return
+        # P1: remapped project paths (and symlink hops) that name docker.sock must omit —
+        # never emit a socket bind just because the Compose source itself was not sock-named.
+        remapped_norm, remapped_full = resolve_bind_source(src, ctx['project_dir'])
+        if (
+            is_docker_socket_path(src)
+            or bind_source_is_docker_socket(remapped_norm, remapped_full)
+        ):
+            entry['_socket'] = True
+            report.add(
+                name,
+                'blocker',
+                'Docker socket mounts are rejected (Phase 3 deploy primitive; not emitted)',
             )
             return
         entry['volumes'].append({
@@ -1923,7 +1945,7 @@ def run_parity(
                 bind_lookup = normalize_bind_map(load_bind_map(bind_map), project_dir)
             else:
                 bind_lookup = normalize_bind_map(bind_map, project_dir)
-        except (OSError, ValueError, json.JSONDecodeError) as error:
+        except (OSError, ValueError, RuntimeError, json.JSONDecodeError) as error:
             bind_map_errors.append('bind map could not be loaded: %s' % error)
 
     report = Report(secret_values)
@@ -2121,7 +2143,11 @@ def load_parity(
     if bind_map_path:
         try:
             bind_map = load_bind_map(bind_map_path)
-        except (OSError, ValueError, json.JSONDecodeError) as error:
+            # Normalize early so unknown ~user keys fail as ComposeImportError (CLI exit 2),
+            # not an uncaught RuntimeError traceback during translate.
+            project = Path(project_dir).resolve() if project_dir else Path(compose_path).resolve().parent
+            bind_map = normalize_bind_map(bind_map, project)
+        except (OSError, ValueError, RuntimeError, json.JSONDecodeError) as error:
             raise ComposeImportError('bind map could not be loaded: %s' % error) from error
     return run_parity(
         compose_path,

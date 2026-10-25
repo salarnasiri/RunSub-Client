@@ -2158,6 +2158,126 @@ services:
             drafted_srcs = {vol['src'] for vol in drafted['services_json']['services'][0]['volumes']}
             self.assertEqual(drafted_srcs, srcs)
 
+    def test_bind_map_remap_to_docker_sock_omits_service(self):
+        """P1: --bind-map target named docker.sock must omit like a direct socket mount."""
+        digest = 'c' * 64
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / 'proj'
+            root.mkdir()
+            sock_dest = root / 'state' / 'docker.sock'
+            sock_dest.parent.mkdir(parents=True)
+            sock_dest.write_text('', encoding='utf-8')
+            outside = Path(tmp) / 'host' / 'engine.sock'
+            outside.parent.mkdir(parents=True)
+            outside.write_text('', encoding='utf-8')
+            bind_map = {str(outside.resolve()): 'state/docker.sock'}
+            (root / 'binds.json').write_text(json.dumps(bind_map), encoding='utf-8')
+            (root / 'compose.yml').write_text(
+                """
+services:
+  eng:
+    image: x:1@sha256:%s
+    volumes: ["%s:/engine.sock"]
+""" % (digest, outside),
+                encoding='utf-8',
+            )
+            result = load_parity(root / 'compose.yml', bind_map_path=root / 'binds.json')
+            self.assertEqual(result['config']['services'], [])
+            self.assertTrue(
+                any('socket' in item['message'].lower() for item in result['findings']),
+            )
+            blob = json.dumps(result['config'])
+            self.assertNotIn('docker.sock', blob)
+
+            from runsub_client.compose_bootstrap import init_from_compose
+
+            drafted = init_from_compose(
+                root / 'compose.yml',
+                full=True,
+                bind_map_path=root / 'binds.json',
+            )
+            self.assertEqual(drafted['services_json']['services'], [])
+            self.assertNotIn('docker.sock', json.dumps(drafted['services_json']))
+            self.assertTrue(
+                any('socket' in item['message'].lower() for item in drafted['gap']['findings']),
+            )
+
+    def test_bind_map_symlink_to_docker_sock_omits_after_remap(self):
+        """P1: remap target that symlinks to docker.sock must also omit."""
+        digest = 'd' * 64
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / 'proj'
+            root.mkdir()
+            real_sock = root / 'state' / 'docker.sock'
+            real_sock.parent.mkdir(parents=True)
+            real_sock.write_text('', encoding='utf-8')
+            alias = root / 'state' / 'engine.sock'
+            alias.symlink_to(real_sock)
+            outside = Path(tmp) / 'host' / 'alias.sock'
+            outside.parent.mkdir(parents=True)
+            outside.write_text('', encoding='utf-8')
+            (root / 'binds.json').write_text(
+                json.dumps({str(outside.resolve()): 'state/engine.sock'}),
+                encoding='utf-8',
+            )
+            (root / 'compose.yml').write_text(
+                """
+services:
+  eng:
+    image: x:1@sha256:%s
+    volumes: ["%s:/var/run/docker.sock"]
+""" % (digest, outside),
+                encoding='utf-8',
+            )
+            # Destination is already docker.sock — omit before remap; also cover source-only case.
+            result = load_parity(root / 'compose.yml', bind_map_path=root / 'binds.json')
+            self.assertEqual(result['config']['services'], [])
+
+            (root / 'compose.yml').write_text(
+                """
+services:
+  eng:
+    image: x:1@sha256:%s
+    volumes: ["%s:/engine.sock"]
+""" % (digest, outside),
+                encoding='utf-8',
+            )
+            result = load_parity(root / 'compose.yml', bind_map_path=root / 'binds.json')
+            self.assertEqual(result['config']['services'], [])
+            self.assertNotIn('docker.sock', json.dumps(result['config']))
+
+    def test_unknown_tilde_user_bind_map_is_compose_import_error(self):
+        """P2: ~missing_user in --bind-map → ComposeImportError, not RuntimeError traceback."""
+        digest = 'e' * 64
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / 'proj'
+            root.mkdir()
+            (root / 'compose.yml').write_text(
+                """
+services:
+  web:
+    image: x:1@sha256:%s
+""" % digest,
+                encoding='utf-8',
+            )
+            (root / 'binds.json').write_text(
+                json.dumps({'~__runsub_judge_missing_user__/keys': 'secrets/ssh'}),
+                encoding='utf-8',
+            )
+            with self.assertRaises(ComposeImportError) as ctx:
+                load_parity(root / 'compose.yml', bind_map_path=root / 'binds.json')
+            self.assertIn('bind map', str(ctx.exception).lower())
+            self.assertIn('home', str(ctx.exception).lower())
+
+            from runsub_client.compose_bootstrap import init_from_compose
+
+            with self.assertRaises(ComposeImportError):
+                init_from_compose(
+                    root / 'compose.yml',
+                    full=True,
+                    bind_map_path=root / 'binds.json',
+                )
+
 
 if __name__ == '__main__':
     unittest.main()
