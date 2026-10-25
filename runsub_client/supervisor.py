@@ -294,16 +294,55 @@ class Supervisor:
         if self._run_create(args,environment).returncode:return False
         return self.health_ready(service['name'],self.config.get('health_timeout',60))
 
+    def _owned_container(self,name,*,missing_ok=False):
+        """Return container name only when live labels match this project+service.
+
+        Name prefix alone is not ownership: refuse stop/rm when runsub.project /
+        runsub.service labels are missing or foreign.
+        """
+        target=self.container(name)
+        if not target.startswith('runsub-'+self.project_id+'-'):
+            raise ValueError('Refusing to mutate non-project container')
+        inspection=self._mutate(['docker','inspect',target])
+        if inspection.returncode:
+            if missing_ok:
+                return None
+            raise ValueError('Project container unavailable')
+        try:
+            items=json.loads(inspection.stdout or b'[]')
+        except (TypeError, json.JSONDecodeError):
+            items=[]
+        if not items:
+            if missing_ok:
+                return None
+            raise ValueError('Project container unavailable')
+        labels=(items[0].get('Config') or {}).get('Labels') or {}
+        if labels.get('runsub.project')!=self.project_id:
+            raise ValueError('Refusing to mutate container owned by another project')
+        if labels.get('runsub.service')!=name:
+            raise ValueError('Refusing to mutate mismatched project service')
+        return target
+
+    def _stop_owned(self,name,*,missing_ok=True):
+        target=self._owned_container(name,missing_ok=missing_ok)
+        if target is None:
+            return True
+        return self._mutate(['docker','stop',target]).returncode==0
+
+    def _stop_rm_owned(self,name,*,missing_ok=True):
+        target=self._owned_container(name,missing_ok=missing_ok)
+        if target is None:
+            return True
+        self._mutate(['docker','stop',target])
+        return self._mutate(['docker','rm',target]).returncode==0
+
     def stop(self,name):
         if name not in {service['name'] for service in self.services}:raise ValueError('Unknown service')
         self.set_enabled(name,False)
         if self.wrap and not self.wrap.get('mutate',False):
             # Persist disable locally; never stop a foreign wrap container.
             return True
-        target=self.container(name)
-        if not target.startswith('runsub-'+self.project_id+'-'):
-            raise ValueError('Refusing to stop non-project container')
-        return self._mutate(['docker','stop',target]).returncode==0
+        return self._stop_owned(name,missing_ok=True)
 
     def resume(self,name):
         self.set_enabled(name,True)
@@ -315,26 +354,40 @@ class Supervisor:
         name=service['name']
         with self.state.db() as db:row=db.execute('SELECT definition FROM service_good WHERE name=?',(name,)).fetchone()
         if not self.image_ready(service['image']):return False
-        target=self.container(name)
-        if not target.startswith('runsub-'+self.project_id+'-'):
-            raise ValueError('Refusing to deploy non-project container')
-        self._mutate(['docker','stop',target])
-        if self._mutate(['docker','rm',target]).returncode:return False
+        if not self._stop_rm_owned(name,missing_ok=True):
+            return False
         if self.start(service):return True
-        self._mutate(['docker','stop',target])
-        self._mutate(['docker','rm',target])
+        self._stop_rm_owned(name,missing_ok=True)
         if row:self.start(json.loads(row[0]))
         return False
 
     def deploy_lock_path(self):
         return self.state.path+'.deploy.lock'
 
+    def _deploy_lock_held(self):
+        """Non-blocking probe: True when another open holds the exclusive deploy lock."""
+        with open(self.deploy_lock_path(),'w') as handle:
+            try:
+                fcntl.flock(handle,fcntl.LOCK_EX|fcntl.LOCK_NB)
+            except BlockingIOError:
+                return True
+            fcntl.flock(handle,fcntl.LOCK_UN)
+            return False
+
     def deploy_status(self):
         with self.state.db() as db:
             row=db.execute('SELECT status,updated_at,detail FROM deploy_state WHERE id=1').fetchone()
         if not row:
             return {'status':'idle','updated_at':None,'detail':''}
-        return {'status':row[0],'updated_at':row[1],'detail':row[2] or ''}
+        status,updated_at,detail=row[0],row[1],row[2] or ''
+        # Crash left SQLite busy while the file lock is free → recover on read.
+        if status=='busy' and not self._deploy_lock_held():
+            detail='stale busy cleared after crash'
+            self._set_deploy_status('failed',detail)
+            with self.state.db() as db:
+                row=db.execute('SELECT status,updated_at,detail FROM deploy_state WHERE id=1').fetchone()
+            return {'status':row[0],'updated_at':row[1],'detail':row[2] or ''}
+        return {'status':status,'updated_at':updated_at,'detail':detail}
 
     def _set_deploy_status(self,status,detail=''):
         if status not in DEPLOY_STATUSES:
@@ -380,16 +433,18 @@ class Supervisor:
                 (service['name'],json.dumps(service)),
             )
 
+    def _rollback_switched(self,names,snapshots,outcomes):
+        for prior in reversed(list(names)):
+            restored=self._restore_service_good(snapshots.get(prior))
+            outcomes.append(('rollback',prior,restored))
+
     def _restore_service_good(self,definition):
         """Recreate a project service from a prior good definition (labelled siblings only)."""
         if not definition:
             return False
         name=definition['name']
-        target=self.container(name)
-        if not target.startswith('runsub-'+self.project_id+'-'):
-            raise ValueError('Refusing to restore non-project container')
-        self._mutate(['docker','stop',target])
-        self._mutate(['docker','rm',target])
+        if not self._stop_rm_owned(name,missing_ok=True):
+            return False
         if not self.start(definition):
             return False
         self._save_service_good(definition)
@@ -420,10 +475,13 @@ class Supervisor:
         with self._exclusive_deploy_lock():
             current=self.deploy_status()
             if current['status']=='busy':
-                # Lock is free but status stuck busy → prior crash; clear then proceed.
+                # Holding the lock ourselves: deploy_status will not auto-clear.
                 self._set_deploy_status('failed','stale busy cleared after crash')
             self._set_deploy_status('busy','')
             outcomes=[]
+            switched=[]
+            snapshots={}
+            in_flight=None
             try:
                 self.network_and_volumes()
                 targets=[]
@@ -445,19 +503,18 @@ class Supervisor:
                         return {'ok':False,'status':'failed','outcomes':outcomes,'detail':detail}
                     outcomes.append(('pull',service['name'],True))
                 snapshots={service['name']:self._load_service_good(service['name']) for service in targets}
-                switched=[]
                 for service in targets:
                     name=service['name']
+                    in_flight=name
                     ok=self.deploy(service)
                     outcomes.append(('deploy',name,ok))
                     if not ok:
-                        for prior in reversed(switched):
-                            restored=self._restore_service_good(snapshots.get(prior))
-                            outcomes.append(('rollback',prior,restored))
+                        self._rollback_switched(switched,snapshots,outcomes)
                         detail='health-gated deploy failed for '+name
                         self._set_deploy_status('failed',detail)
                         return {'ok':False,'status':'failed','outcomes':outcomes,'detail':detail}
                     switched.append(name)
+                    in_flight=None
                     self._save_service_good(service)
                     self.failures.pop(name,None)
                     self.retry_at.pop(name,None)
@@ -467,6 +524,13 @@ class Supervisor:
             except DeployBusy:
                 raise
             except Exception as error:
+                # Health-False path returns above; exceptions must still restore snapshots.
+                rollback_names=list(switched)
+                if in_flight and in_flight not in rollback_names:
+                    rollback_names.append(in_flight)
+                    outcomes.append(('deploy',in_flight,False))
+                if rollback_names:
+                    self._rollback_switched(rollback_names,snapshots,outcomes)
                 detail=str(error)[:200]
                 self._set_deploy_status('failed',detail)
                 raise
@@ -481,6 +545,14 @@ class Supervisor:
         if self.wrap and not self.wrap.get('mutate',False):
             self._persist_status()
             return []
+        # Share the deploy lock so reconcile cannot interleave with deploy_project.
+        try:
+            with self._exclusive_deploy_lock():
+                return self._reconcile_mutate()
+        except DeployBusy:
+            return []
+
+    def _reconcile_mutate(self):
         self.network_and_volumes()
         observed=self.observe()
         ordered=self._ordered_services()
@@ -490,7 +562,7 @@ class Supervisor:
             if not self.enabled(name):
                 # Never stop wrap-sourced containers; only project-owned runsub-* names.
                 if current and current['status']=='running' and current.get('source')!='wrap':
-                    outcomes.append(('stop',name,self._mutate(['docker','stop',self.container(name)]).returncode==0))
+                    outcomes.append(('stop',name,self._stop_owned(name,missing_ok=True)))
                 continue
             if self.retry_at.get(name,0)>self.clock():continue
             if any(not self.enabled(dep) or not self.health_ready(dep,self.config.get('health_timeout',60)) for dep in service.get('depends_on',[])):continue
@@ -501,8 +573,14 @@ class Supervisor:
                 continue
             if not current:action='create';ok=self.start(service)
             elif current['fingerprint']!=fingerprint:action='deploy';ok=self.deploy(service)
-            elif current['status']!='running':action='start';ok=self._mutate(['docker','start',self.container(name)]).returncode==0 and self.health_ready(name)
-            elif current['health']=='unhealthy':action='restart';ok=self._mutate(['docker','restart',self.container(name)]).returncode==0 and self.health_ready(name)
+            elif current['status']!='running':
+                target=self._owned_container(name,missing_ok=True)
+                action='start'
+                ok=bool(target) and self._mutate(['docker','start',target]).returncode==0 and self.health_ready(name)
+            elif current['health']=='unhealthy':
+                target=self._owned_container(name,missing_ok=False)
+                action='restart'
+                ok=self._mutate(['docker','restart',target]).returncode==0 and self.health_ready(name)
             else:continue
             outcomes.append((action,name,ok))
             if ok:
@@ -515,7 +593,8 @@ class Supervisor:
         declared={service['name'] for service in self.services}
         for name in set(observed)-declared:
             if observed[name].get('source')=='wrap':continue
-            if observed[name]['status']=='running':outcomes.append(('stop',name,self._mutate(['docker','stop',self.container(name)]).returncode==0))
+            if observed[name]['status']=='running':
+                outcomes.append(('stop',name,self._stop_owned(name,missing_ok=True)))
         self._persist_status()
         return outcomes
 
