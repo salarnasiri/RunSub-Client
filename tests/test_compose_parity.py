@@ -1830,6 +1830,122 @@ services:
             )
             self.assertEqual(missing['config']['services'][0]['volumes'], [])
 
+    def test_trailing_comment_after_quoted_secret_still_scrubs(self):
+        """P1: TOKEN='CANARY\\'suffix' # comment must decode into scrub set."""
+        digest = 'b' * 64
+        canary = 'CANARY_AUDIT_927461'
+        decoded = canary + "'suffix"
+        from runsub_client.compose_bootstrap import init_from_compose
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / '.env.secrets').write_text(
+                "TOKEN='%s\\'suffix' # comment\n" % canary,
+                encoding='utf-8',
+            )
+            (root / 'compose.yml').write_text(
+                """
+services:
+  web:
+    image: nginx:1@sha256:%s
+    env_file: .env.secrets
+    command: ["echo", %s]
+""" % (digest, json.dumps(decoded)),
+                encoding='utf-8',
+            )
+            result = run_parity(root / 'compose.yml')
+            blob = json.dumps(result['config']) + json.dumps(result['findings'])
+            self.assertNotIn(canary, blob)
+            self.assertNotIn(decoded, blob)
+            self.assertEqual(result['config']['services'][0]['command'], ['echo', '${REDACTED}'])
+            self.assertGreaterEqual(result['blockers'], 1)
+            loaded = load_parity(root / 'compose.yml', env_files=['.env.secrets'])
+            self.assertNotIn(decoded, json.dumps(loaded['config']) + json.dumps(loaded['findings']))
+            drafted = init_from_compose(root / 'compose.yml', full=True)
+            self.assertNotIn(decoded, json.dumps(drafted['services_json']) + json.dumps(drafted['gap']))
+
+    def test_unknown_escape_preserved_in_scrub_set(self):
+        """P1: TOKEN='CANARY\\q\\'suffix' resolves to CANARY\\q'suffix and must scrub."""
+        digest = 'b' * 64
+        canary = 'CANARY_AUDIT_927461'
+        resolved = canary + "\\q'suffix"
+        from runsub_client.compose_bootstrap import init_from_compose
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / '.env.secrets').write_text(
+                "TOKEN='%s\\q\\'suffix'\n" % canary,
+                encoding='utf-8',
+            )
+            (root / 'compose.yml').write_text(
+                """
+services:
+  web:
+    image: nginx:1@sha256:%s
+    env_file: .env.secrets
+    command: ["echo", %s]
+""" % (digest, json.dumps(resolved)),
+                encoding='utf-8',
+            )
+            result = run_parity(root / 'compose.yml')
+            blob = json.dumps(result['config']) + json.dumps(result['findings'])
+            self.assertNotIn(canary, blob)
+            self.assertNotIn(resolved, blob)
+            self.assertEqual(result['config']['services'][0]['command'], ['echo', '${REDACTED}'])
+            self.assertGreaterEqual(result['blockers'], 1)
+
+            (root / '.env.secrets').write_text(
+                'TOKEN="%s\\q\\"suffix"\n' % canary,
+                encoding='utf-8',
+            )
+            resolved_dq = canary + '\\q"suffix'
+            (root / 'dq.yml').write_text(
+                """
+services:
+  web:
+    image: nginx:1@sha256:%s
+    env_file: .env.secrets
+    command: ["echo", %s]
+""" % (digest, json.dumps(resolved_dq)),
+                encoding='utf-8',
+            )
+            dq = run_parity(root / 'dq.yml')
+            self.assertNotIn(resolved_dq, json.dumps(dq['config']))
+            loaded = load_parity(root / 'compose.yml', env_files=['.env.secrets'])
+            self.assertNotIn(canary, json.dumps(loaded['config']))
+            drafted = init_from_compose(root / 'compose.yml', full=True)
+            self.assertNotIn(canary, json.dumps(drafted['services_json']))
+
+    def test_utf8_skip_inside_open_quote_keeps_later_token(self):
+        """P1: corrupt line closing an open quote must not absorb later TOKEN=canary."""
+        digest = 'b' * 64
+        canary = 'CANARY_AUDIT_927461'
+        from runsub_client.compose_bootstrap import init_from_compose
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / '.env.secrets').write_bytes(
+                b'OTHER="first\nBROKEN=\xff"\nTOKEN=%s\n' % canary.encode('utf-8'),
+            )
+            (root / 'compose.yml').write_text(
+                """
+services:
+  web:
+    image: nginx:1@sha256:%s
+    env_file: .env.secrets
+    command: ["echo", "%s"]
+""" % (digest, canary),
+                encoding='utf-8',
+            )
+            result = run_parity(root / 'compose.yml')
+            self.assertNotIn(canary, json.dumps(result['config']) + json.dumps(result['findings']))
+            self.assertEqual(result['config']['services'][0]['command'], ['echo', '${REDACTED}'])
+            self.assertTrue(any('invalid UTF-8' in item['message'] for item in result['findings']))
+            loaded = load_parity(root / 'compose.yml', env_files=['.env.secrets'])
+            self.assertNotIn(canary, json.dumps(loaded['config']) + json.dumps(loaded['findings']))
+            drafted = init_from_compose(root / 'compose.yml', full=True)
+            self.assertNotIn(canary, json.dumps(drafted['services_json']) + json.dumps(drafted['gap']))
+
 
 if __name__ == '__main__':
     unittest.main()

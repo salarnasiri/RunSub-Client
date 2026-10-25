@@ -493,7 +493,8 @@ def _decode_env_escapes(body: str, quote: str):
 
     Returns ``(decoded, extra_fragments)``. Extra fragments include prefixes before
     escaped quotes (so ``CANARY\\'suffix`` also registers ``CANARY`` for scrub) and
-    segments around decoded newlines.
+    segments around decoded newlines. Unknown escapes (``\\q``) keep the backslash —
+    Compose resolves ``'CANARY\\q\\'suffix'`` to ``CANARY\\q'suffix``.
     """
     out: list[str] = []
     extras: list[str] = []
@@ -518,16 +519,23 @@ def _decode_env_escapes(body: str, quote: str):
                     if prefix:
                         extras.append(prefix)
                     out.append('"')
+                elif nxt == '\\':
+                    out.append('\\')
                 else:
+                    # Unknown escape: preserve backslash (Compose / dotenv).
+                    out.append('\\')
                     out.append(nxt)
             else:
-                # Single-quoted: \\' → ', \\ → \, other \\X → X (Compose env files).
+                # Single-quoted: \\' → ', \\ → \; unknown \\X keeps the backslash.
                 if nxt == "'":
                     prefix = ''.join(out)
                     if prefix:
                         extras.append(prefix)
                     out.append("'")
+                elif nxt == '\\':
+                    out.append('\\')
                 else:
+                    out.append('\\')
                     out.append(nxt)
             index += 2
             continue
@@ -539,14 +547,28 @@ def _decode_env_escapes(body: str, quote: str):
 def _unquote_secret_value(raw: str):
     """Strip quotes and decode escapes for secret scrub registration.
 
+    Trailing ``# comment`` after a closing quote is ignored (Compose env syntax).
     Returns ``(decoded_value, undecoded_body_or_None, extra_fragments)``. Undecoded
     body is set when escapes were present so both forms can scrub (Compose resolves
     the decoded form).
     """
     stripped = raw.strip()
-    if len(stripped) >= 2 and stripped[0] == stripped[-1] and stripped[0] in '"\'':
+    if stripped[:1] in '"\'':
         quote = stripped[0]
-        body = stripped[1:-1]
+        index = 1
+        length = len(stripped)
+        while index < length:
+            char = stripped[index]
+            if char == '\\' and index + 1 < length:
+                index += 2
+                continue
+            if char == quote:
+                body = stripped[1:index]
+                decoded, extras = _decode_env_escapes(body, quote)
+                return decoded, (body if body != decoded else None), extras
+            index += 1
+        # Unclosed on this fragment alone — still register a best-effort body.
+        body = stripped[1:]
         decoded, extras = _decode_env_escapes(body, quote)
         return decoded, (body if body != decoded else None), extras
     return stripped.split(' #', 1)[0].rstrip(), None, []
@@ -610,6 +632,10 @@ def _parse_secret_env_text_fail_closed(raw_text: str, path_label: str):
                 _register_secret_value_fragments(merged, values)
                 # Also strip a leading opener so interior lines still register.
                 _register_secret_value_fragments(merged.lstrip()[1:] if merged.lstrip()[:1] == quote else merged, values)
+                # Harvest KEY=value lines absorbed into the broken multiline (e.g. after
+                # a UTF-8 skip removed a closing quote) so later TOKEN=canary still scrubs.
+                for absorbed in merged.splitlines():
+                    _harvest_assignment_line_for_scrub(absorbed, names, values)
                 names.add(name)
                 errors.append(
                     'secret env file %s could not be parsed (invalid env syntax at line %d)'
@@ -634,6 +660,58 @@ def _parse_secret_env_text_fail_closed(raw_text: str, path_label: str):
     return names, values, errors
 
 
+def _harvest_assignment_line_for_scrub(line: str, names: set[str], values: set[str]) -> None:
+    """Register NAME=value from one line for scrub (ignore multiline quote context)."""
+    stripped = line.strip()
+    if not stripped or stripped.startswith('#'):
+        return
+    if stripped.startswith('export '):
+        stripped = stripped[7:].lstrip()
+    name, separator, rest = stripped.partition('=')
+    name = name.strip()
+    if not separator or not envfile.NAME.fullmatch(name):
+        return
+    names.add(name)
+    value, undecoded_body, escape_fragments = _unquote_secret_value(rest)
+    if value:
+        _register_secret_value_fragments(value, values)
+    if undecoded_body:
+        _register_secret_value_fragments(undecoded_body, values)
+    for fragment in escape_fragments:
+        _register_secret_value_fragments(fragment, values)
+
+
+def _assignment_line_open_quote(line: str):
+    """Return the unclosed quote char started by a KEY=value line, or None."""
+    stripped = line.strip()
+    if stripped.startswith('export '):
+        stripped = stripped[7:].lstrip()
+    _name, separator, rest = stripped.partition('=')
+    if not separator:
+        return None
+    probe = rest.lstrip()
+    if probe[:1] in '"\'':
+        quote = probe[0]
+        if not _quote_is_closed(probe, quote):
+            return quote
+    return None
+
+
+def _continuation_closes_quote(line: str, quote: str) -> bool:
+    """True when a multiline continuation line contains an unescaped closer."""
+    index = 0
+    length = len(line)
+    while index < length:
+        char = line[index]
+        if char == '\\' and index + 1 < length:
+            index += 2
+            continue
+        if char == quote:
+            return True
+        index += 1
+    return False
+
+
 def _split_env_file_raw_lines(data: bytes) -> list[bytes]:
     """Split env file bytes on ``\\n``, ``\\r\\n``, or lone ``\\r``."""
     normalized = data.replace(b'\r\n', b'\n').replace(b'\r', b'\n')
@@ -643,20 +721,31 @@ def _split_env_file_raw_lines(data: bytes) -> list[bytes]:
 def _decode_secret_env_bytes(data: bytes, label: str):
     """Decode secret env bytes; on UTF-8 errors keep valid lines for scrub.
 
-    Returns ``(text, errors)``. Corrupt lines are skipped so later
-    ``TOKEN=canary`` lines remain available for redaction (and CR-only endings
-    still split correctly).
+    Returns ``(text, errors)``. Corrupt lines are skipped; if a skip happens while a
+    quoted value is still open, a synthetic closer is inserted so later
+    ``TOKEN=canary`` assignments are not absorbed into the unfinished quote.
     """
     try:
         return data.decode('utf-8'), []
     except UnicodeDecodeError:
         lines: list[str] = []
+        open_quote = None
         for raw_line in _split_env_file_raw_lines(data):
             try:
-                lines.append(raw_line.decode('utf-8'))
+                line = raw_line.decode('utf-8')
             except UnicodeDecodeError:
-                # Skip the bad line; continue so subsequent secrets still scrub.
+                # Skip the bad line; close any open quote so subsequent assignments parse.
+                if open_quote:
+                    lines.append(open_quote)
+                    open_quote = None
                 continue
+            if open_quote:
+                lines.append(line)
+                if _continuation_closes_quote(line, open_quote):
+                    open_quote = None
+                continue
+            lines.append(line)
+            open_quote = _assignment_line_open_quote(line)
         return '\n'.join(lines), [
             'secret env file %s could not be read (invalid UTF-8)' % label,
         ]
