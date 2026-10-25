@@ -123,7 +123,57 @@ def main(argv=None):
     init.add_argument('--out', type=Path, help='Write drafts here (required to emit files)')
     init.add_argument('--digests', type=Path, help='Optional JSON map of image tag → sha256 digest')
     init.add_argument('--project-name', default=None, help='Project label for runsub.yaml draft')
+    init.add_argument(
+        '--full',
+        action='store_true',
+        help='Emit full Compose→services.json parity (volumes/ports/health/env_files); never emits docker.sock services',
+    )
+    parity = commands.add_parser(
+        'compose-parity',
+        help='Full offline Compose→services.json parity + gap report (PyYAML; never writes without --emit)',
+    )
+    parity.add_argument('--compose', type=Path, required=True, help='Docker Compose file')
+    parity.add_argument('--project-dir', type=Path, default=None, help='Project root (default: compose directory)')
+    parity.add_argument('--env-file', action='append', default=[], help='Repeatable; later files win (names+interpolation)')
+    parity.add_argument('--env-example', action='append', default=[], help='Names-only file that must be covered')
+    parity.add_argument('--digests', type=Path, help='JSON map of image tag → sha256 digest')
+    parity.add_argument('--agent-services', default='', help='Comma-separated Compose services that use the agent profile')
+    parity.add_argument('--emit', type=Path, help='Write translated services.json candidate here (no secret values)')
+    parity.add_argument('--json', action='store_true', help='Print full gap JSON on stdout')
     args = parser.parse_args(argv)
+
+    if args.command == 'compose-parity':
+        from .compose_import import ComposeImportError
+        from .compose_parity import gap_dict, load_parity
+        agents = [item for item in args.agent_services.split(',') if item]
+        try:
+            result = load_parity(
+                args.compose,
+                digests_path=args.digests,
+                project_dir=args.project_dir,
+                env_files=args.env_file,
+                env_examples=args.env_example,
+                agent_services=agents,
+            )
+        except ComposeImportError as error:
+            print(str(error), file=sys.stderr)
+            raise SystemExit(2)
+        if args.emit:
+            Path(args.emit).write_text(json.dumps(result['config'], indent=2) + '\n', encoding='utf-8')
+        gap = gap_dict(result)
+        if args.json:
+            print(json.dumps(gap, indent=2))
+        else:
+            print(
+                'project %s: %d services translated, %d blockers'
+                % (result['project'], len(result['services_translated']), result['blockers']),
+                flush=True,
+            )
+            for severity in ('blocker', 'deviation', 'note'):
+                for item in result['findings']:
+                    if item['severity'] == severity:
+                        print('%-9s %-22s %s' % (severity, item['service'], item['message']), flush=True)
+        raise SystemExit(1 if result['blockers'] else 0)
 
     if args.command == 'init':
         if not args.compose:
@@ -136,6 +186,7 @@ def main(argv=None):
                 out_dir=args.out,
                 digests_path=args.digests,
                 project_name=args.project_name,
+                full=args.full,
             )
         except ComposeImportError as error:
             print(str(error), file=sys.stderr)

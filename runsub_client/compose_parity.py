@@ -1,0 +1,531 @@
+"""Full Compose → services.json parity translator (offline, optional PyYAML).
+
+Re-homes the ecosystem-phase1 `tools/compose_parity.py` logic onto the public client
+path, adapted to the current `profiles.validate_service` schema:
+
+- network ∈ {internal, egress}
+- never emit docker_socket / allow_docker_socket (Phase 3); socket mounts are blockers
+- binds must stay under the project directory
+- depends_on is translated (runtime enforces health waits)
+- environment values stay as Compose text / `${NAME}` refs — secret file values never
+  appear in the gap report or emitted config
+
+Not project discovery. Source of truth remains runsub.yaml. PyYAML is a dev-only
+optional dependency (same as compose_import).
+"""
+from __future__ import annotations
+
+import json
+import os
+import re
+import shlex
+from pathlib import Path
+
+from . import envfile, profiles
+from .compose_import import ComposeImportError, apply_digest, _require_yaml
+
+HANDLED = {
+    'image', 'build', 'container_name', 'cpus', 'mem_limit', 'memswap_limit', 'env_file',
+    'environment', 'volumes', 'networks', 'depends_on', 'healthcheck', 'restart', 'ports',
+    'command', 'entrypoint', 'user', 'working_dir', 'profiles', 'stop_grace_period',
+    'read_only', 'pids_limit', 'cap_add',
+}
+SIMPLE_DURATION = re.compile(r'^[1-9][0-9]{0,3}[sm]$')
+REFERENCE = re.compile(r'\$\{([A-Za-z_][A-Za-z0-9_]*)(?::?([-?])([^}]*))?\}')
+DEFAULT_PROJECT_ID = '00000000-0000-4000-8000-000000000001'
+
+
+class Report:
+    def __init__(self):
+        self.items = []
+
+    def add(self, service, severity, message):
+        self.items.append({'service': service, 'severity': severity, 'message': message})
+
+    def blockers(self):
+        return [item for item in self.items if item['severity'] == 'blocker']
+
+
+def text(value):
+    return value if isinstance(value, str) else str(value)
+
+
+def duration(value, report, service, label):
+    """Compose durations like 30s / 5m pass through; compound values such as 1m30s become seconds."""
+    value = text(value)
+    if SIMPLE_DURATION.fullmatch(value):
+        return value
+    match = re.fullmatch(r'(?:(\d+)m)?(?:(\d+)s)?', value)
+    if match and (match.group(1) or match.group(2)):
+        seconds = int(match.group(1) or 0) * 60 + int(match.group(2) or 0)
+        if 0 < seconds <= 9999:
+            return '%ds' % seconds
+    report.add(service, 'blocker', '%s %r cannot be expressed' % (label, value))
+    return None
+
+
+def split_outside_references(value):
+    """Split on ':' but not inside ${...}, whose ':-' / ':?' operators would otherwise be cut."""
+    parts, current, depth = [], '', 0
+    for index, char in enumerate(value):
+        if value.startswith('${', index):
+            depth += 1
+        elif char == '}' and depth:
+            depth -= 1
+        if char == ':' and not depth:
+            parts.append(current)
+            current = ''
+        else:
+            current += char
+    return parts + [current]
+
+
+def _depends_names(spec):
+    depends = spec.get('depends_on')
+    if not depends:
+        return []
+    if isinstance(depends, dict):
+        return list(depends)
+    if isinstance(depends, list):
+        names = []
+        for item in depends:
+            if isinstance(item, str):
+                names.append(item)
+            elif isinstance(item, dict):
+                names.extend(item)
+        return names
+    return []
+
+
+def _map_network(compose_key, compose_networks, report, service):
+    """Map a Compose network key onto RunSub {internal, egress}."""
+    declared = (compose_networks.get(compose_key) or {}) if isinstance(compose_networks, dict) else {}
+    explicit = declared.get('name') if isinstance(declared, dict) else None
+    candidates = [compose_key, explicit]
+    for candidate in candidates:
+        if candidate in {'internal', 'egress'}:
+            return candidate
+    if compose_key in (None, 'default') or compose_key == 'default':
+        return 'internal'
+    report.add(
+        service,
+        'note',
+        'compose network %r mapped to project network internal (RunSub only supports internal|egress)'
+        % compose_key,
+    )
+    return 'internal'
+
+
+def translate_health(name, health, entry, report):
+    if health.get('disable'):
+        return
+    test = health.get('test')
+    if isinstance(test, str):
+        command = ['sh', '-c', test]
+    elif test and test[0] == 'CMD':
+        command = [text(item) for item in test[1:]]
+    elif test and test[0] == 'CMD-SHELL':
+        command = ['sh', '-c', text(test[1])]
+    else:
+        report.add(name, 'blocker', 'unsupported healthcheck test %r' % (test,))
+        return
+    result = {'command': command}
+    for key in ('interval', 'timeout', 'start_period'):
+        if key in health:
+            value = duration(health[key], report, name, 'healthcheck ' + key)
+            if value:
+                result[key] = value
+    if 'retries' in health:
+        result['retries'] = int(health['retries'])
+    if 'start_interval' in health:
+        report.add(name, 'blocker', 'healthcheck start_interval is not supported')
+    entry['healthcheck'] = result
+
+
+def translate_volume(name, item, entry, ctx, report, expand):
+    if isinstance(item, dict):
+        kind, source, target = item.get('type'), item.get('source'), item.get('target')
+        readonly = bool(item.get('read_only'))
+    else:
+        parts = [expand(part, 'volume') for part in split_outside_references(text(item))]
+        source, target = parts[0], parts[1] if len(parts) > 1 else None
+        readonly = len(parts) > 2 and 'ro' in parts[2].split(',')
+        kind = 'bind' if source.startswith(('.', '/', '~')) else 'volume'
+    if not source or not target:
+        report.add(name, 'blocker', 'anonymous or malformed volume %r' % (item,))
+        return
+    source = expand(source, 'volume source')
+    if source.endswith('docker.sock') or source in profiles.SOCKETS:
+        # Phase 3: never emit docker_socket / deploy-socket services.
+        entry['_socket'] = True
+        report.add(
+            name,
+            'blocker',
+            'Docker socket mounts are rejected (Phase 3 deploy primitive; not emitted)',
+        )
+        return
+    if kind == 'bind':
+        path = Path(source).expanduser()
+        if not path.is_absolute():
+            path = (ctx['project_dir'] / path)
+        resolved = Path(os.path.normpath(str(path)))
+        project_root = ctx['project_dir'].resolve()
+        try:
+            under_project = resolved.resolve().is_relative_to(project_root)
+        except FileNotFoundError:
+            under_project = str(resolved).startswith(str(project_root))
+        if not under_project:
+            report.add(
+                name,
+                'blocker',
+                'bind source %r is outside the project root; remap under the install root or supply an operator map'
+                % source,
+            )
+            return
+        entry['volumes'].append({
+            'type': 'bind',
+            'src': str(resolved.resolve()) if resolved.exists() else str(resolved),
+            'dst': target,
+            'readonly': readonly,
+        })
+        return
+    declared = ctx['volumes'].get(source)
+    if declared is None:
+        report.add(name, 'blocker', 'volume %r is not declared at the top level' % source)
+    volume = (declared or {}).get('name') or source
+    entry['volumes'].append({'type': 'volume', 'name': volume, 'dst': target, 'readonly': readonly})
+
+
+def translate_service(name, spec, ctx, report):
+    if not isinstance(spec, dict):
+        report.add(name, 'blocker', 'service must be a mapping')
+        return None
+    unknown = sorted(set(spec) - HANDLED)
+    for key in unknown:
+        report.add(name, 'blocker', 'compose key not supported by RunSub: ' + key)
+    if spec.get('profiles'):
+        report.add(name, 'note', 'skipped: only starts under compose profile(s) %s' % ', '.join(spec['profiles']))
+        return None
+
+    def expand(value, label, strict=True):
+        try:
+            return envfile.interpolate(text(value), ctx['lookup'])
+        except ValueError as error:
+            if strict:
+                report.add(name, 'blocker', '%s: %s' % (label, error))
+            return text(value)
+
+    entry = {'name': name}
+    image = spec.get('image')
+    if not image:
+        report.add(name, 'blocker', 'no image (build-only services need a published digest-pinned image)')
+        image = ''
+    else:
+        image = expand(image, 'image')
+    if spec.get('build'):
+        report.add(name, 'note', 'build block ignored: RunSub runs published images (CI builds them)')
+    if image and '${' in image:
+        report.add(
+            name,
+            'blocker',
+            'image contains an unevaluated ${} reference; resolve tags locally then pass --digests',
+        )
+    elif image:
+        pinned, blocker = apply_digest(image, ctx['digests'])
+        if blocker:
+            report.add(name, 'blocker', blocker)
+            entry['image'] = image
+        else:
+            entry['image'] = pinned
+    else:
+        entry['image'] = ''
+
+    entry['profile'] = 'service'
+    if 'container_name' in spec:
+        ctx['renamed'].append(name)
+    if 'cpus' in spec:
+        entry['cpus'] = float(spec['cpus'])
+    if 'mem_limit' in spec:
+        entry['memory'] = text(spec['mem_limit']).lower().replace('b', '')
+        if 'memswap_limit' in spec and text(spec['memswap_limit']).lower().replace('b', '') != entry['memory']:
+            report.add(name, 'blocker', 'memswap_limit differs from mem_limit; RunSub always sets them equal')
+    elif 'memswap_limit' in spec:
+        report.add(name, 'blocker', 'memswap_limit without mem_limit')
+    if 'pids_limit' in spec:
+        entry['pids_limit'] = int(spec['pids_limit'])
+
+    if 'command' in spec:
+        command = spec['command']
+        entry['command'] = shlex.split(command) if isinstance(command, str) else [text(item) for item in command]
+    if 'entrypoint' in spec:
+        entrypoint = spec['entrypoint']
+        entry['entrypoint'] = (
+            shlex.split(entrypoint) if isinstance(entrypoint, str) else [text(item) for item in entrypoint]
+        )
+    if 'user' in spec:
+        entry['user'] = text(spec['user'])
+    if 'working_dir' in spec:
+        entry['workdir'] = spec['working_dir']
+    if spec.get('read_only'):
+        entry['read_only'] = True
+    if 'cap_add' in spec:
+        report.add(name, 'note', 'compose cap_add ignored; RunSub keeps Docker defaults minus NET_RAW')
+
+    restart = spec.get('restart', 'no')
+    restart = 'no' if restart in (False, 'no') else restart
+    if restart == 'always':
+        report.add(name, 'deviation', "restart 'always' becomes 'unless-stopped'")
+        restart = 'unless-stopped'
+    if restart not in profiles.RESTART:
+        report.add(name, 'blocker', 'restart policy %r is not supported' % restart)
+    entry['restart'] = restart
+    if 'stop_grace_period' in spec:
+        seconds = duration(spec['stop_grace_period'], report, name, 'stop_grace_period')
+        if seconds:
+            entry['stop_timeout'] = int(seconds[:-1]) * (60 if seconds.endswith('m') else 1)
+
+    env_files = spec.get('env_file', [])
+    env_files = [env_files] if isinstance(env_files, (str, dict)) else list(env_files or [])
+    entry['env_files'] = []
+    for item in env_files:
+        path = item['path'] if isinstance(item, dict) else item
+        # Prefer project-relative paths so install/runtime stay under project_root.
+        rel = str(path)
+        entry['env_files'].append(rel)
+
+    environment = spec.get('environment', {})
+    if isinstance(environment, list):
+        environment = dict(item.split('=', 1) if '=' in item else (item, None) for item in environment)
+    # Values stay as unexpanded Compose text so no secret is written to the emitted config.
+    entry['env'] = {
+        key: ('${%s}' % key if value is None else text(value))
+        for key, value in (environment or {}).items()
+    }
+    for key, value in entry['env'].items():
+        for match in REFERENCE.finditer(value):
+            ctx['referenced'].setdefault(match.group(1), set()).add((name, match.group(2)))
+
+    entry['volumes'] = []
+    for item in spec.get('volumes', []) or []:
+        translate_volume(name, item, entry, ctx, report, expand)
+
+    networks = spec.get('networks') or ['default']
+    if isinstance(networks, dict):
+        networks = list(networks)
+    else:
+        networks = list(networks)
+    if len(networks) > 1:
+        report.add(name, 'blocker', 'multiple networks (%s) are not supported' % ', '.join(map(str, networks)))
+    entry['network'] = _map_network(networks[0] if networks else 'default', ctx['compose_networks'], report, name)
+
+    raw_ports = spec.get('ports', []) or []
+    entry['ports'] = []
+    for item in raw_ports:
+        port = expand(item if isinstance(item, str) else text(item.get('published', item)), 'port')
+        if isinstance(item, dict):
+            target = item.get('target')
+            published = item.get('published')
+            host_ip = item.get('host_ip') or '127.0.0.1'
+            if published is not None and target is not None:
+                port = '%s:%s:%s' % (host_ip, published, target)
+        entry['ports'].append(text(port))
+    for port in entry['ports']:
+        if not profiles.LOOPBACK_PORT.fullmatch(port):
+            report.add(name, 'blocker', 'port %r is not a 127.0.0.1 binding' % port)
+
+    depends = _depends_names(spec)
+    if depends:
+        entry['depends_on'] = depends
+        report.add(
+            name,
+            'note',
+            'depends_on (%s) translated; RunSub supervisor waits for dependency health'
+            % ', '.join(depends),
+        )
+    if 'healthcheck' in spec and isinstance(spec['healthcheck'], dict):
+        translate_health(name, spec['healthcheck'], entry, report)
+
+    if entry.pop('_socket', False):
+        # Do not emit deploy-socket services (Phase 3).
+        return None
+
+    if name in ctx['agent_services']:
+        entry['profile'] = 'agent'
+        if entry['ports']:
+            report.add(name, 'blocker', 'agent services cannot publish ports')
+        if 'cpus' not in entry or 'memory' not in entry:
+            report.add(name, 'blocker', 'agent services must set cpus and mem_limit')
+
+    entry['cap_add'] = sorted(profiles.CAPABILITIES)
+    # Soft-validate shape against current schema when image is pinned and no prior blockers.
+    if entry.get('image') and '@sha256:' in entry['image']:
+        try:
+            profiles.validate_service(
+                {**entry, 'docker_socket': False},
+                ctx['project_id'],
+                str(ctx['project_dir']),
+            )
+        except ValueError as error:
+            if not any(item['service'] == name and item['severity'] == 'blocker' for item in report.items):
+                report.add(name, 'blocker', 'does not validate: %s' % error)
+    return entry
+
+
+def env_parity(files, ctx, report, example_files):
+    """Names-only env parity. Never loads or reports secret values."""
+    defined = set()
+    for path in files:
+        defined |= envfile.names([path])
+    for name, uses in sorted(ctx['referenced'].items()):
+        for service, operator in sorted(uses):
+            if name not in defined and name not in os.environ and operator is None:
+                report.add(service, 'blocker', '${%s} has no default and is not defined in the env files' % name)
+            if name not in defined and name not in os.environ and operator == '?':
+                report.add(service, 'blocker', 'required ${%s:?} is not defined in the env files' % name)
+    undefined = sorted(set(ctx['referenced']) - defined)
+    summary = {
+        'defined': len(defined),
+        'referenced_by_compose': len(ctx['referenced']),
+        'referenced_but_not_in_files': undefined,
+    }
+    for path in example_files:
+        missing = sorted(envfile.names([path]) - defined)
+        summary['missing_from_files_vs_' + Path(path).name] = missing
+        for name in missing:
+            report.add('env', 'blocker', '%s lists %s but the env files do not define it' % (Path(path).name, name))
+    return summary
+
+
+def run_parity(
+    compose_path,
+    *,
+    project_dir=None,
+    env_files=None,
+    env_examples=None,
+    digests=None,
+    agent_services=None,
+    project_id=DEFAULT_PROJECT_ID,
+    process_env=None,
+):
+    """Translate a Compose file into services.json candidates + gap findings.
+
+    Returns dict with keys: project, services (list), config (emit doc), findings,
+    blockers (int), env (summary), services_translated.
+    Never includes env secret values in findings or config.
+    """
+    yaml = _require_yaml()
+    compose_path = Path(compose_path).resolve()
+    compose = yaml.safe_load(compose_path.read_text(encoding='utf-8'))
+    if not isinstance(compose, dict):
+        raise ComposeImportError('compose file must be a mapping')
+    project_dir = Path(project_dir).resolve() if project_dir else compose_path.parent
+    project = compose.get('name') or project_dir.name
+    env_paths = []
+    for item in env_files or []:
+        path = Path(item)
+        env_paths.append(path if path.is_absolute() else (project_dir / path))
+    # Interpolation lookup may read values for tag expansion; findings/emit never echo them.
+    process_env = {} if process_env is None else process_env
+    values = envfile.load([str(p) for p in env_paths], process_env=process_env) if env_paths else {}
+    lookup = lambda name: process_env.get(name) if name in process_env else values.get(name)
+    digest_map = digests or {}
+    if isinstance(digest_map, (str, Path)):
+        digest_map = json.loads(Path(digest_map).read_text(encoding='utf-8'))
+        if not isinstance(digest_map, dict):
+            raise ComposeImportError('digests file must be a JSON object')
+
+    report = Report()
+    ctx = {
+        'project': project,
+        'project_dir': project_dir,
+        'project_id': project_id,
+        'lookup': lookup,
+        'volumes': compose.get('volumes') or {},
+        'compose_networks': compose.get('networks') or {},
+        'digests': digest_map,
+        'referenced': {},
+        'agent_services': set(agent_services or ()),
+        'renamed': [],
+    }
+    services = []
+    for name, spec in (compose.get('services') or {}).items():
+        entry = translate_service(name, spec, ctx, report)
+        if entry:
+            services.append(entry)
+
+    env_summary = env_parity(env_paths, ctx, report, [Path(p) for p in (env_examples or [])])
+    if ctx['renamed']:
+        report.add(
+            'runner',
+            'deviation',
+            'container_name changes to runsub-<project>-<service> for %d services; '
+            'service-name DNS is kept with a network alias'
+            % len(ctx['renamed']),
+        )
+    report.add(
+        'runner',
+        'deviation',
+        'every service gains no-new-privileges and loses NET_RAW (other Docker default capabilities are kept)',
+    )
+    report.add(
+        'runner',
+        'note',
+        'images are never pulled by the supervisor (--pull=never); pull/pin them before it runs',
+    )
+
+    config = {
+        'project_id': project_id,
+        'project_root': str(project_dir),
+        'allow_egress': any(item.get('network') == 'egress' for item in services),
+        'services': services,
+    }
+    return {
+        'project': project,
+        'services_translated': [item['name'] for item in services],
+        'services': services,
+        'config': config,
+        'env': env_summary,
+        'findings': report.items,
+        'blockers': len(report.blockers()),
+        'discovery': False,
+        'note': 'Compose parity is offline assistance only; project SoT is runsub.yaml',
+    }
+
+
+def load_parity(
+    compose_path,
+    *,
+    digests_path=None,
+    project_dir=None,
+    env_files=None,
+    env_examples=None,
+    agent_services=None,
+    project_id=DEFAULT_PROJECT_ID,
+):
+    digests = None
+    if digests_path:
+        digests = json.loads(Path(digests_path).read_text(encoding='utf-8'))
+        if not isinstance(digests, dict):
+            raise ComposeImportError('digests file must be a JSON object')
+    return run_parity(
+        compose_path,
+        project_dir=project_dir,
+        env_files=env_files,
+        env_examples=env_examples,
+        digests=digests,
+        agent_services=agent_services,
+        project_id=project_id,
+    )
+
+
+def gap_dict(result):
+    """Public gap document: findings without any env values."""
+    return {
+        'project': result['project'],
+        'services_translated': result['services_translated'],
+        'env': result['env'],
+        'findings': result['findings'],
+        'blockers': result['blockers'],
+        'discovery': False,
+        'note': result.get('note'),
+    }

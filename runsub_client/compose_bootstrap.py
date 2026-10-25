@@ -5,7 +5,8 @@ import json
 import re
 from pathlib import Path
 
-from .compose_import import ComposeImportError, gap_report, load_compose_gap
+from .compose_import import load_compose_gap
+from .compose_parity import gap_dict, load_parity
 
 SERVICE_ID = re.compile(r'^[a-z0-9][a-z0-9_.-]{0,62}$')
 BANNER = """# DRAFT — review before copying into your application repository.
@@ -72,14 +73,34 @@ def init_from_compose(
     out_dir: Path | None = None,
     digests_path: Path | None = None,
     project_name: str | None = None,
+    full: bool = False,
 ) -> dict:
-    """Return drafts and gap report. Writes files only when out_dir is set."""
+    """Return drafts and gap report. Writes files only when out_dir is set.
+
+    With full=True, services.json comes from compose_parity (volumes/ports/health/env_files).
+    Socket-using services are reported as blockers and omitted (Phase 3).
+    """
     compose_path = Path(compose_path)
-    gap = load_compose_gap(compose_path, str(digests_path) if digests_path else None)
     name = project_name or compose_path.stem.replace('-', ' ').replace('_', ' ').title()
-    service_ids = [row['id'] for row in gap.get('services') or [] if SERVICE_ID.fullmatch(row.get('id', ''))]
+    if full:
+        parity = load_parity(
+            compose_path,
+            digests_path=str(digests_path) if digests_path else None,
+            project_dir=compose_path.parent,
+        )
+        gap = gap_dict(parity)
+        service_ids = [sid for sid in parity['services_translated'] if SERVICE_ID.fullmatch(sid)]
+        services_doc = parity['config']
+        # Prefer a human project label in the yaml draft when provided.
+        if project_name:
+            name = project_name
+        else:
+            name = parity['project']
+    else:
+        gap = load_compose_gap(compose_path, str(digests_path) if digests_path else None)
+        service_ids = [row['id'] for row in gap.get('services') or [] if SERVICE_ID.fullmatch(row.get('id', ''))]
+        services_doc = draft_services_json('00000000-0000-4000-8000-000000000001', gap)
     yaml_text = draft_runsub_yaml(name, service_ids)
-    services_doc = draft_services_json('00000000-0000-4000-8000-000000000001', gap)
     result = {
         'runsub_yaml': yaml_text,
         'services_json': services_doc,
