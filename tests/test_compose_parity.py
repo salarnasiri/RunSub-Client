@@ -186,7 +186,7 @@ services:
             self.assertNotIn('SECRET_SENTINEL', blob)
             self.assertTrue(
                 any(
-                    item['severity'] == 'blocker' and 'literal default' in item['message']
+                    item['severity'] == 'blocker' and 'literal ${:-}' in item['message']
                     for item in result['findings']
                     if item['service'] == 'web'
                 ),
@@ -237,6 +237,69 @@ services:
             self.assertTrue(
                 any(item['severity'] == 'blocker' and 'literal ${:-}' in item['message'] for item in result['findings']),
             )
+
+    def test_string_command_default_redacted_before_split(self):
+        """P1: command string must be sanitized before shlex so spaced defaults cannot leak."""
+        compose = """
+services:
+  web:
+    image: nginx:1@sha256:%s
+    command: "echo ${TOKEN:-SECRET_SENTINEL extra}"
+    entrypoint: "echo ${TOKEN:-SECRET_SENTINEL extra}"
+""" % ('a' * 64)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / 'compose.yml').write_text(compose, encoding='utf-8')
+            result = run_parity(root / 'compose.yml')
+            blob = json.dumps(result['config']) + json.dumps(gap_dict(result)) + json.dumps(result['findings'])
+            self.assertNotIn('SECRET_SENTINEL', blob)
+            web = result['config']['services'][0]
+            self.assertEqual(web['command'], ['echo', '${TOKEN}'])
+            self.assertEqual(web['entrypoint'], ['echo', '${TOKEN}'])
+
+    def test_workdir_volume_target_port_defaults_redacted(self):
+        """P1: working_dir / volume target / published port :- defaults must not leak."""
+        compose = """
+services:
+  web:
+    image: nginx:1@sha256:%s
+    working_dir: /app/${TOKEN:-SECRET_SENTINEL}
+    volumes:
+      - type: volume
+        source: data
+        target: /app/${TOKEN:-SECRET_SENTINEL}
+    ports:
+      - target: 80
+        published: "${PORT:-SECRET_SENTINEL}"
+        host_ip: 127.0.0.1
+volumes:
+  data: {}
+""" % ('b' * 64)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / 'compose.yml').write_text(compose, encoding='utf-8')
+            result = run_parity(root / 'compose.yml')
+            blob = json.dumps(result['config']) + json.dumps(gap_dict(result)) + json.dumps(result['findings'])
+            self.assertNotIn('SECRET_SENTINEL', blob)
+            web = result['config']['services'][0]
+            self.assertEqual(web['workdir'], '/app/${TOKEN}')
+            self.assertEqual(web['volumes'][0]['dst'], '/app/${TOKEN}')
+            self.assertEqual(web['ports'][0], '127.0.0.1:${PORT}:80')
+
+    def test_nested_image_default_redacted(self):
+        """P1: nested ${TOKEN:-${FALLBACK}SECRET…} must not leave sentinel in image/gap."""
+        compose = """
+services:
+  web:
+    image: example:${TOKEN:-${FALLBACK}SECRET_SENTINEL}
+"""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / 'compose.yml').write_text(compose, encoding='utf-8')
+            result = run_parity(root / 'compose.yml')
+            blob = json.dumps(result['config']) + json.dumps(gap_dict(result)) + json.dumps(result['findings'])
+            self.assertNotIn('SECRET_SENTINEL', blob)
+            self.assertEqual(result['config']['services'][0]['image'], 'example:${TOKEN}')
 
     def test_destination_docker_socket_bind_omitted(self):
         """Socket target /var/run/docker.sock must block even when source is not named docker.sock."""

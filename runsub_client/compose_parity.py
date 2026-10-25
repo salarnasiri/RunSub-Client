@@ -31,10 +31,9 @@ HANDLED = {
     'read_only', 'pids_limit', 'cap_add',
 }
 SIMPLE_DURATION = re.compile(r'^[1-9][0-9]{0,3}[sm]$')
-# Operator group may be None (${NAME}) or '-' / '?' (${NAME:-x} / ${NAME:?msg}).
+VAR_NAME = re.compile(r'^[A-Za-z_][A-Za-z0-9_]*')
+# Flat REFERENCE kept only for env_parity operator tracking on already-sanitized names-only text.
 REFERENCE = re.compile(r'\$\{([A-Za-z_][A-Za-z0-9_]*)(?::?([-?])([^}]*))?\}')
-# Like REFERENCE but also matches $$ so expand can preserve unresolved ${NAME} placeholders.
-EXPAND_REF = re.compile(r'\$\$|\$\{([A-Za-z_][A-Za-z0-9_]*)(?::?([-?])([^}]*))?\}')
 DEFAULT_PROJECT_ID = '00000000-0000-4000-8000-000000000001'
 
 
@@ -83,31 +82,159 @@ def is_secret_env_path(path) -> bool:
     return 'secret' in name
 
 
+def _scan_ref_end(value: str, start: int) -> int | None:
+    """Return index past closing `}` for `${` at start, respecting nested `${...}`."""
+    if not value.startswith('${', start):
+        return None
+    depth = 1
+    index = start + 2
+    length = len(value)
+    while index < length and depth:
+        if value.startswith('${', index):
+            depth += 1
+            index += 2
+            continue
+        if value[index] == '{':
+            depth += 1
+        elif value[index] == '}':
+            depth -= 1
+        index += 1
+    return index if depth == 0 else None
+
+
+def iter_dollar_refs(value: str):
+    """Yield (start, end, inner) for each top-level `${...}` (nested-brace aware)."""
+    index = 0
+    length = len(value)
+    while index < length:
+        if value.startswith('$$', index):
+            index += 2
+            continue
+        if value.startswith('${', index):
+            end = _scan_ref_end(value, index)
+            if end is None:
+                index += 1
+                continue
+            yield index, end, value[index + 2:end - 1]
+            index = end
+            continue
+        index += 1
+
+
+def parse_ref_inner(inner: str):
+    """Return (name, operator, argument). operator is None, '-', or '?'."""
+    match = VAR_NAME.match(inner)
+    if not match:
+        return None, None, None
+    name = match.group(0)
+    rest = inner[match.end():]
+    if not rest:
+        return name, None, None
+    if rest.startswith(':?') or rest.startswith('?'):
+        return name, '?', rest[2:] if rest.startswith(':') else rest[1:]
+    if rest.startswith(':-') or rest.startswith('-'):
+        return name, '-', rest[2:] if rest.startswith(':') else rest[1:]
+    return name, None, None
+
+
+def strip_defaults_nested(value: str) -> tuple[str, bool]:
+    """Rewrite every `${NAME:-…}` (nested defaults OK) to `${NAME}`. Keep `:?` forms."""
+    changed = False
+    chunks = []
+    last = 0
+    for start, end, inner in iter_dollar_refs(value):
+        chunks.append(value[last:start])
+        name, operator, _argument = parse_ref_inner(inner)
+        if name and operator == '-':
+            chunks.append('${%s}' % name)
+            changed = True
+        elif name and ':-' in inner:
+            # Malformed / odd nesting still carrying a default — names-only, never emit payload.
+            chunks.append('${%s}' % name)
+            changed = True
+        else:
+            chunks.append(value[start:end])
+        last = end
+    chunks.append(value[last:])
+    return ''.join(chunks), changed
+
+
 def is_reference_expression(value: str) -> bool:
     """True when value is only ${...} / $$ pieces (no bare literal outside braces)."""
-    remainder = REFERENCE.sub('', value)
-    remainder = remainder.replace('$$', '')
-    return remainder.strip() == ''
+    index = 0
+    length = len(value)
+    while index < length:
+        if value[index].isspace():
+            index += 1
+            continue
+        if value.startswith('$$', index):
+            index += 2
+            continue
+        if value.startswith('${', index):
+            end = _scan_ref_end(value, index)
+            if end is None:
+                return False
+            index = end
+            continue
+        return False
+    return True
 
 
-def strip_literal_defaults(value: str) -> tuple[str, bool]:
-    """Rewrite ${NAME:-literal} / ${NAME-literal} to ${NAME}. Keep :? error messages."""
-    changed = False
+def expand_public_nested(raw: str, lookup) -> str:
+    """Expand resolved public values; keep unresolved refs as `${NAME}` (never insert :- defaults)."""
+    chunks = []
+    index = 0
+    length = len(raw)
+    while index < length:
+        if raw.startswith('$$', index):
+            chunks.append('$')
+            index += 2
+            continue
+        if raw.startswith('${', index):
+            end = _scan_ref_end(raw, index)
+            if end is None:
+                chunks.append(raw[index])
+                index += 1
+                continue
+            inner = raw[index + 2:end - 1]
+            name, operator, _argument = parse_ref_inner(inner)
+            if not name:
+                chunks.append(raw[index:end])
+                index = end
+                continue
+            found = lookup(name)
+            if operator == '?':
+                if not found:
+                    raise ValueError('Required variable %s is not set' % name)
+                chunks.append(found)
+            elif found:
+                chunks.append(found)
+            else:
+                chunks.append('${%s}' % name)
+            index = end
+            continue
+        chunks.append(raw[index])
+        index += 1
+    return ''.join(chunks)
 
-    def replacer(match):
-        nonlocal changed
-        name, operator, argument = match.group(1), match.group(2), match.group(3)
-        if operator == '-' and argument is not None and argument != '':
-            changed = True
-            return '${%s}' % name
-        return match.group(0)
 
-    return REFERENCE.sub(replacer, value), changed
+def ref_names(value: str) -> list[str]:
+    names = []
+    for _start, _end, inner in iter_dollar_refs(value):
+        name, _operator, _argument = parse_ref_inner(inner)
+        if name:
+            names.append(name)
+    return names
 
 
-def redact_literal_defaults(value, report, service, label) -> str:
-    """Strip ${:-literal} defaults from any emitted string field; never echo the literal."""
-    sanitized, stripped = strip_literal_defaults(text(value))
+def sanitize_compose_string(value, report, service, label, ctx, *, do_expand=True, strict=True) -> str:
+    """Single path for every Compose string that may hold `${…}`.
+
+    - Strips `${NAME:-literal}` / nested defaults to `${NAME}` (+ blocker; never echoes literal)
+    - Optionally expands public env values; keeps unresolved as `${NAME}`
+    - Never expands secret-backed names; scrubs secret values from results
+    """
+    cleaned, stripped = strip_defaults_nested(text(value))
     if stripped:
         report.add(
             service,
@@ -115,25 +242,31 @@ def redact_literal_defaults(value, report, service, label) -> str:
             '%s had literal ${:-} default(s) redacted to names-only; keep secret defaults out of compose'
             % label,
         )
-    return sanitized
-
-
-def expand_public(raw, lookup):
-    """Expand only resolved public values; keep unresolved refs as ${NAME} (never insert :- defaults)."""
-    def replacer(match):
-        if match.group(0) == '$$':
-            return '$'
-        name, operator, _argument = match.group(1), match.group(2), match.group(3)
-        found = lookup(name)
-        if operator == '?':
-            if not found:
-                raise ValueError('Required variable %s is not set' % name)
-            return found
-        if found:
-            return found
-        return '${%s}' % name
-
-    return EXPAND_REF.sub(replacer, raw)
+    if not do_expand:
+        return cleaned
+    secret_refs = sorted({name for name in ref_names(cleaned) if name in ctx['secret_names']})
+    if secret_refs:
+        report.add(
+            service,
+            'blocker',
+            '%s references secret-backed variable(s) %s; resolve with a non-secret digest map or public env file'
+            % (label, ', '.join(secret_refs)),
+        )
+        return cleaned
+    try:
+        expanded = expand_public_nested(cleaned, ctx['lookup'])
+    except ValueError as error:
+        if strict:
+            report.add(service, 'blocker', '%s: %s' % (label, error))
+        return cleaned
+    scrubbed = scrub_secrets(expanded, ctx['secret_values'])
+    if scrubbed != expanded:
+        report.add(
+            service,
+            'blocker',
+            '%s expands to a value present in secret env files; redacted' % label,
+        )
+    return scrubbed
 
 
 def is_docker_socket_path(path) -> bool:
@@ -210,23 +343,26 @@ def _map_network(compose_key, compose_networks, report, service):
     return 'internal'
 
 
-def translate_health(name, health, entry, report):
+def translate_health(name, health, entry, report, ctx):
     if health.get('disable'):
         return
     test = health.get('test')
     if isinstance(test, str):
-        command = ['sh', '-c', redact_literal_defaults(test, report, name, 'healthcheck')]
+        command = ['sh', '-c', sanitize_compose_string(test, report, name, 'healthcheck', ctx)]
     elif test and test[0] == 'CMD':
-        command = [redact_literal_defaults(item, report, name, 'healthcheck') for item in test[1:]]
+        command = [
+            sanitize_compose_string(item, report, name, 'healthcheck', ctx) for item in test[1:]
+        ]
     elif test and test[0] == 'CMD-SHELL':
-        command = ['sh', '-c', redact_literal_defaults(test[1], report, name, 'healthcheck')]
+        command = ['sh', '-c', sanitize_compose_string(test[1], report, name, 'healthcheck', ctx)]
     else:
         report.add(name, 'blocker', 'unsupported healthcheck test %r' % (test,))
         return
     result = {'command': command}
     for key in ('interval', 'timeout', 'start_period'):
         if key in health:
-            value = duration(health[key], report, name, 'healthcheck ' + key)
+            raw = sanitize_compose_string(health[key], report, name, 'healthcheck ' + key, ctx)
+            value = duration(raw, report, name, 'healthcheck ' + key)
             if value:
                 result[key] = value
     if 'retries' in health:
@@ -238,8 +374,16 @@ def translate_health(name, health, entry, report):
 
 def translate_volume(name, item, entry, ctx, report, expand):
     if isinstance(item, dict):
-        kind, source, target = item.get('type'), item.get('source'), item.get('target')
+        kind = item.get('type')
+        source = item.get('source')
+        target = item.get('target')
         readonly = bool(item.get('read_only'))
+        if source is not None:
+            source = expand(source, 'volume source')
+        if target is not None:
+            target = expand(target, 'volume target')
+        if kind is None:
+            kind = 'bind' if text(source or '').startswith(('.', '/', '~')) else 'volume'
     else:
         parts = [expand(part, 'volume') for part in split_outside_references(text(item))]
         source, target = parts[0], parts[1] if len(parts) > 1 else None
@@ -249,15 +393,6 @@ def translate_volume(name, item, entry, ctx, report, expand):
         report.add(name, 'blocker', 'anonymous or malformed volume %r' % (item,))
         return
     # Phase 3: socket if source OR target is the engine socket (e.g. ./engine.sock:/var/run/docker.sock).
-    if is_docker_socket_path(source) or is_docker_socket_path(target):
-        entry['_socket'] = True
-        report.add(
-            name,
-            'blocker',
-            'Docker socket mounts are rejected (Phase 3 deploy primitive; not emitted)',
-        )
-        return
-    source = expand(source, 'volume source')
     if is_docker_socket_path(source) or is_docker_socket_path(target):
         entry['_socket'] = True
         report.add(
@@ -298,19 +433,22 @@ def translate_volume(name, item, entry, ctx, report, expand):
     entry['volumes'].append({'type': 'volume', 'name': volume, 'dst': target, 'readonly': readonly})
 
 
-def _emit_command_list(name, label, value, report):
-    """Return a command/entrypoint list, or None when the Compose value is unusable."""
+def _emit_command_list(name, label, value, report, ctx):
+    """Return a command/entrypoint list, or None when the Compose value is unusable.
+
+    Full string forms are sanitized **before** shlex.split so `${:-…}` defaults with
+    spaces cannot leak across tokens.
+    """
     if value is None:
         report.add(name, 'blocker', '%s is null' % label)
         return None
     if isinstance(value, str):
-        items = shlex.split(value)
-    elif isinstance(value, list):
-        items = [text(item) for item in value]
-    else:
-        report.add(name, 'blocker', '%s must be a string or list' % label)
-        return None
-    return [redact_literal_defaults(item, report, name, label) for item in items]
+        sanitized = sanitize_compose_string(value, report, name, label, ctx)
+        return shlex.split(sanitized)
+    if isinstance(value, list):
+        return [sanitize_compose_string(item, report, name, label, ctx) for item in value]
+    report.add(name, 'blocker', '%s must be a string or list' % label)
+    return None
 
 
 def translate_service(name, spec, ctx, report):
@@ -325,35 +463,7 @@ def translate_service(name, spec, ctx, report):
         return None
 
     def expand(value, label, strict=True):
-        # Strip ${:-literal} before interpolate so Compose defaults never land in emit/gap.
-        raw = redact_literal_defaults(value, report, name, label)
-        refs = [match.group(1) for match in REFERENCE.finditer(raw)]
-        secret_refs = sorted({ref for ref in refs if ref in ctx['secret_names']})
-        if secret_refs:
-            # Never expand secret-backed names into emit/findings (would leak .env.secrets values).
-            report.add(
-                name,
-                'blocker',
-                '%s references secret-backed variable(s) %s; resolve with a non-secret digest map or public env file'
-                % (label, ', '.join(secret_refs)),
-            )
-            return raw
-        try:
-            expanded = expand_public(raw, ctx['lookup'])
-        except ValueError as error:
-            if strict:
-                report.add(name, 'blocker', '%s: %s' % (label, error))
-            return raw
-        # Public env may reuse a secret file's value (TAG=same as TOKEN); never emit it.
-        scrubbed = scrub_secrets(expanded, ctx['secret_values'])
-        if scrubbed != expanded:
-            report.add(
-                name,
-                'blocker',
-                '%s expands to a value present in secret env files; redacted' % label,
-            )
-            return scrubbed
-        return expanded
+        return sanitize_compose_string(value, report, name, label, ctx, do_expand=True, strict=strict)
 
     entry = {'name': name}
     image = spec.get('image')
@@ -396,17 +506,17 @@ def translate_service(name, spec, ctx, report):
         entry['pids_limit'] = int(spec['pids_limit'])
 
     if 'command' in spec:
-        command = _emit_command_list(name, 'command', spec['command'], report)
+        command = _emit_command_list(name, 'command', spec['command'], report, ctx)
         if command is not None:
             entry['command'] = command
     if 'entrypoint' in spec:
-        entrypoint = _emit_command_list(name, 'entrypoint', spec['entrypoint'], report)
+        entrypoint = _emit_command_list(name, 'entrypoint', spec['entrypoint'], report, ctx)
         if entrypoint is not None:
             entry['entrypoint'] = entrypoint
     if 'user' in spec:
-        entry['user'] = text(spec['user'])
+        entry['user'] = expand(spec['user'], 'user')
     if 'working_dir' in spec:
-        entry['workdir'] = spec['working_dir']
+        entry['workdir'] = expand(spec['working_dir'], 'working_dir')
     if spec.get('read_only'):
         entry['read_only'] = True
     if 'cap_add' in spec:
@@ -421,7 +531,8 @@ def translate_service(name, spec, ctx, report):
         report.add(name, 'blocker', 'restart policy %r is not supported' % restart)
     entry['restart'] = restart
     if 'stop_grace_period' in spec:
-        seconds = duration(spec['stop_grace_period'], report, name, 'stop_grace_period')
+        grace = expand(spec['stop_grace_period'], 'stop_grace_period')
+        seconds = duration(grace, report, name, 'stop_grace_period')
         if seconds:
             entry['stop_timeout'] = int(seconds[:-1]) * (60 if seconds.endswith('m') else 1)
 
@@ -430,8 +541,8 @@ def translate_service(name, spec, ctx, report):
     entry['env_files'] = []
     for item in env_files:
         path = item['path'] if isinstance(item, dict) else item
-        # Prefer project-relative paths so install/runtime stay under project_root.
-        entry['env_files'].append(str(path))
+        # Prefer project-relative paths; still run through the shared sanitizer.
+        entry['env_files'].append(sanitize_compose_string(path, report, name, 'env_file', ctx, do_expand=False))
 
     environment = spec.get('environment', {})
     if isinstance(environment, list):
@@ -452,17 +563,9 @@ def translate_service(name, spec, ctx, report):
                     % (key, key),
                 )
             else:
-                sanitized, stripped = strip_literal_defaults(raw)
-                if stripped:
-                    entry['env'][key] = sanitized
-                    report.add(
-                        name,
-                        'blocker',
-                        'literal default in environment for %s redacted to names-only ${}; '
-                        'keep secret defaults out of compose' % key,
-                    )
-                else:
-                    entry['env'][key] = sanitized
+                entry['env'][key] = sanitize_compose_string(
+                    raw, report, name, 'environment %s' % key, ctx, do_expand=False,
+                )
         for match in REFERENCE.finditer(entry['env'][key]):
             ctx['referenced'].setdefault(match.group(1), set()).add((name, match.group(2)))
 
@@ -494,6 +597,9 @@ def translate_service(name, spec, ctx, report):
             published = item.get('published')
             host_ip = item.get('host_ip') or '127.0.0.1'
             if published is not None and target is not None:
+                host_ip = expand(host_ip, 'port host_ip')
+                published = expand(published, 'port published')
+                target = expand(target, 'port target')
                 port = '%s:%s:%s' % (host_ip, published, target)
             else:
                 report.add(name, 'blocker', 'unsupported port mapping %r' % (item,))
@@ -516,7 +622,10 @@ def translate_service(name, spec, ctx, report):
             % ', '.join(depends),
         )
     if 'healthcheck' in spec and isinstance(spec['healthcheck'], dict):
-        translate_health(name, spec['healthcheck'], entry, report)
+        translate_health(name, spec['healthcheck'], entry, report, ctx)
+
+    # Unknown keys like labels already blocked above; if present as strings in future HANDLED
+    # set, they must also go through sanitize_compose_string — no field-by-field exceptions.
 
     if entry.pop('_socket', False):
         # Do not emit deploy-socket services (Phase 3).
