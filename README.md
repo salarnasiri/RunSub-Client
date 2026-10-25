@@ -206,12 +206,14 @@ SQLite. Updates gracefully stop a service and restore its last healthy image def
 when startup fails. Rotation of locally referenced secret files is not rolled back.
 No project workload may mount a Docker socket, including deploy-profile services.
 
-Project-scoped deploy (local break-glass CLI; no HTTP control-plane wire yet) pulls
-digest-pinned images, recreates **this** project's labelled services in `depends_on`
-order, health-gates each step, and rolls already-switched services back to
-`service_good` on failure. Status is `idle` / `busy` / `failed` with an exclusive
-lock (concurrent callers get busy; a crash clears a stale busy). Agents never see
-the engine socket and cannot cross projects.
+Project-scoped deploy pulls digest-pinned images, recreates **this** project's
+labelled services in `depends_on` order, health-gates each step, and rolls
+already-switched services back to `service_good` on failure. Status is
+`idle` / `busy` / `failed` with an exclusive lock (concurrent callers get busy;
+a crash clears a stale busy). Agents never see the engine socket and cannot
+cross projects.
+
+Break-glass CLI (no network):
 
 ```sh
 docker compose -f /srv/runsub/your-project/compose.json run --rm services service status
@@ -222,6 +224,34 @@ docker compose -f /srv/runsub/your-project/compose.json run --rm services servic
 docker compose -f /srv/runsub/your-project/compose.json run --rm services deploy status
 docker compose -f /srv/runsub/your-project/compose.json run --rm services deploy run --pull
 docker compose -f /srv/runsub/your-project/compose.json run --rm services deploy run --skip api --names db,web
+```
+
+### Loopback deploy API
+
+An optional HTTP listener wraps the same project deploy primitive for host/edge
+callers (for example a CI webhook on the instance). It binds **`127.0.0.1` only**,
+requires `RUNSUB_DEPLOY_API_SECRET` (fail-closed if unset or weak), and never
+mounts a Docker socket into workloads. **Do not** put the secret, listen port, or
+route into agent/job env or mounts — agents stay network-none and must not reach
+this API.
+
+| Method | Path | Result |
+|--------|------|--------|
+| `POST` | `/v1/deploy` | **202** accepted (async) or **409** busy; header `x-deploy-secret` |
+| `GET` | `/v1/deploy/status` | Local `idle` / `busy` / `failed` JSON; same secret header |
+
+Optional JSON body on `POST`: `names` (string list), `skip` (string list), `pull`
+(boolean). No project inventory or credentials belong in the body.
+
+```sh
+export RUNSUB_DEPLOY_API_SECRET='a-long-random-value'
+# optional: RUNSUB_DEPLOY_API_PORT=9473
+docker compose -f /srv/runsub/your-project/compose.json run --rm -p 127.0.0.1:9473:9473 \
+  -e RUNSUB_DEPLOY_API_SECRET services deploy serve
+curl -sS -X POST http://127.0.0.1:9473/v1/deploy \
+  -H "x-deploy-secret: $RUNSUB_DEPLOY_API_SECRET" \
+  -H 'Content-Type: application/json' \
+  -d '{"pull":true}'
 ```
 
 ### Observing an existing Compose stack (wrap)

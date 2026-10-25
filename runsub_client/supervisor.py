@@ -5,7 +5,9 @@ docker calls always use the process DOCKER_HOST (project DinD). Observe-only hos
 targeting uses wrap.docker_host or RUNSUB_OBSERVE_DOCKER_HOST and never stop/start/rm.
 
 Phase 3: project-scoped deploy recreates labelled siblings in depends_on order with
-digest pull, health-gated rollback, and a local idle/busy/failed status. No HTTP yet.
+digest pull, health-gated rollback, and a local idle/busy/failed status. Loopback HTTP
+wrapping this primitive lives in deploy_api (127.0.0.1 + shared secret); workloads never
+receive the socket, secret, or listen route.
 """
 import fcntl
 import hashlib

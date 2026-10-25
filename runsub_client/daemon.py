@@ -91,7 +91,7 @@ def main(argv=None):
     lifecycle = commands.add_parser('service')
     lifecycle.add_argument('action', choices=['status', 'start', 'stop', 'restart', 'logs', 'deploy'])
     lifecycle.add_argument('name', nargs='?')
-    deploy = commands.add_parser('deploy', help='Project-scoped deploy (local break-glass; no control-plane HTTP yet)')
+    deploy = commands.add_parser('deploy', help='Project-scoped deploy (CLI break-glass + loopback HTTP API)')
     deploy_cmds = deploy.add_subparsers(dest='deploy_command', required=True)
     deploy_run = deploy_cmds.add_parser('run', help='Pull digests and recreate labelled project services')
     deploy_run.add_argument('--names', default='', help='Comma-separated allowlist of service names')
@@ -108,6 +108,22 @@ def main(argv=None):
         help='Never pull; images must already exist on the project engine',
     )
     deploy_cmds.add_parser('status', help='Show local deploy status (idle/busy/failed)')
+    deploy_serve = deploy_cmds.add_parser(
+        'serve',
+        help='Loopback HTTP deploy API (127.0.0.1 only; requires RUNSUB_DEPLOY_API_SECRET)',
+    )
+    deploy_serve.add_argument(
+        '--port',
+        type=int,
+        default=None,
+        help='Listen port (default 9473 or RUNSUB_DEPLOY_API_PORT)',
+    )
+    deploy_serve.add_argument(
+        '--secret-file',
+        type=Path,
+        default=None,
+        help='Read shared secret from this file (else RUNSUB_DEPLOY_API_SECRET)',
+    )
     create = commands.add_parser('workflow')
     create.add_argument('id')
     create.add_argument('definition')
@@ -266,6 +282,29 @@ def main(argv=None):
         supervisor = Supervisor(service_config, state)
         if args.deploy_command == 'status':
             print(json.dumps(supervisor.deploy_status()))
+            return
+        if args.deploy_command == 'serve':
+            import os
+            from .deploy_api import DEFAULT_PORT, DeployApiConfigError, DeployApiServer
+            secret = None
+            if args.secret_file:
+                secret = Path(args.secret_file).read_text(encoding='utf-8').strip()
+            else:
+                secret = os.environ.get('RUNSUB_DEPLOY_API_SECRET')
+            port = args.port
+            if port is None:
+                port = int(os.environ.get('RUNSUB_DEPLOY_API_PORT') or DEFAULT_PORT)
+            try:
+                server = DeployApiServer(supervisor, secret, port=port)
+            except DeployApiConfigError as error:
+                print(str(error), file=sys.stderr)
+                raise SystemExit(2)
+            print(
+                'Deploy API listening on http://127.0.0.1:%d (POST /v1/deploy, GET /v1/deploy/status)'
+                % port,
+                flush=True,
+            )
+            server.serve_forever()
             return
         names = [item for item in args.names.split(',') if item] or None
         skip = [item for item in args.skip.split(',') if item] or None
