@@ -982,10 +982,19 @@ def is_docker_socket_path(path) -> bool:
 
 
 def resolve_bind_source(source, project_dir):
-    """Return (normalized, fully_resolved) following symlinks even when dangling."""
-    path = Path(source).expanduser()
+    """Return (normalized, fully_resolved) following symlinks even when dangling.
+
+    Unknown ``~user`` home expansion becomes ``ComposeImportError`` (CLI exit 2),
+    matching bind-map key/target handling — never an uncaught RuntimeError.
+    """
+    try:
+        path = Path(source).expanduser()
+    except RuntimeError as error:
+        raise ComposeImportError(
+            'bind source could not expand home directory (%r)' % (source,),
+        ) from error
     if not path.is_absolute():
-        path = project_dir / path
+        path = Path(project_dir) / path
     normalized = Path(os.path.normpath(str(path)))
     try:
         fully = normalized.resolve(strict=False)

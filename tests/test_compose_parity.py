@@ -2373,6 +2373,52 @@ services:
                     bind_map_path=root / 'binds.json',
                 )
 
+    def test_unknown_tilde_user_bind_source_is_compose_import_error(self):
+        """P2: ~missing_user in Compose bind source → ComposeImportError (both APIs)."""
+        digest = '2' * 64
+        missing = '~__runsub_rejudge_missing_user__/keys'
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / 'proj'
+            root.mkdir()
+            (root / 'compose.yml').write_text(
+                """
+services:
+  web:
+    image: x:1@sha256:%s
+    volumes: ["%s:/keys:ro"]
+""" % (digest, missing),
+                encoding='utf-8',
+            )
+            with self.assertRaises(ComposeImportError) as ctx:
+                load_parity(root / 'compose.yml')
+            message = str(ctx.exception).lower()
+            self.assertIn('bind source', message)
+            self.assertIn('home', message)
+            with self.assertRaises(ComposeImportError):
+                run_parity(root / 'compose.yml')
+
+            from runsub_client.compose_bootstrap import init_from_compose
+
+            with self.assertRaises(ComposeImportError) as init_ctx:
+                init_from_compose(root / 'compose.yml', full=True)
+            self.assertIn('home', str(init_ctx.exception).lower())
+
+            # Valid bind-map must not mask Compose-source ~user expand failure.
+            (root / 'secrets' / 'ssh').mkdir(parents=True)
+            (root / 'binds.json').write_text(
+                json.dumps({str((root / 'outside-keys').resolve()): 'secrets/ssh'}),
+                encoding='utf-8',
+            )
+            with self.assertRaises(ComposeImportError) as mapped:
+                load_parity(root / 'compose.yml', bind_map_path=root / 'binds.json')
+            self.assertIn('bind source', str(mapped.exception).lower())
+            with self.assertRaises(ComposeImportError):
+                init_from_compose(
+                    root / 'compose.yml',
+                    full=True,
+                    bind_map_path=root / 'binds.json',
+                )
+
 
 if __name__ == '__main__':
     unittest.main()
