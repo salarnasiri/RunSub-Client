@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import json
 import os
+import posixpath
 import re
 import shlex
 from pathlib import Path
@@ -126,7 +127,7 @@ def iter_dollar_refs(value: str):
 
 
 def parse_ref_inner(inner: str):
-    """Return (name, operator, argument). operator is None, '-', or '?'."""
+    """Return (name, operator, argument). operator is None, '-', '+', or '?'."""
     match = VAR_NAME.match(inner)
     if not match:
         return None, None, None
@@ -134,64 +135,118 @@ def parse_ref_inner(inner: str):
     rest = inner[match.end():]
     if not rest:
         return name, None, None
-    if rest.startswith(':?') or rest.startswith('?'):
+    if rest.startswith(':?') or (rest.startswith('?') and not rest.startswith('?-')):
         return name, '?', rest[2:] if rest.startswith(':') else rest[1:]
+    if rest.startswith(':+') or rest.startswith('+'):
+        return name, '+', rest[2:] if rest.startswith(':') else rest[1:]
     if rest.startswith(':-') or rest.startswith('-'):
         return name, '-', rest[2:] if rest.startswith(':') else rest[1:]
     return name, None, None
 
 
+def _scan_brace_end(value: str, start: int) -> int | None:
+    """Return index past closing `}` for `{` at start (nested `{` / `${` aware)."""
+    if start >= len(value) or value[start] != '{':
+        return None
+    depth = 1
+    index = start + 1
+    length = len(value)
+    while index < length and depth:
+        if value.startswith('${', index):
+            depth += 1
+            index += 2
+            continue
+        if value[index] == '{':
+            depth += 1
+        elif value[index] == '}':
+            depth -= 1
+        index += 1
+    return index if depth == 0 else None
+
+
 def _literal_payloads(argument: str) -> set[str]:
-    """Collect literal default payloads (including nested) for redaction sets."""
+    """Collect literal default/alternate payloads (including nested) for redaction sets."""
     if not argument:
         return set()
-    if '${' not in argument:
-        return {argument}
     payloads = set()
+    if '${' not in argument:
+        payloads.add(argument)
+        return payloads
     last = 0
     for start, end, inner in iter_dollar_refs(argument):
         between = argument[last:start]
         if between:
             payloads.add(between)
         _name, operator, nested = parse_ref_inner(inner)
-        if operator == '-' and nested is not None:
+        if operator in {'-', '+'} and nested is not None:
             payloads |= _literal_payloads(nested)
         last = end
     tail = argument[last:]
     if tail:
         payloads.add(tail)
-    return payloads
+    return {item for item in payloads if item}
+
+
+def _strip_one_ref(inner: str) -> tuple[str | None, bool, set[str]]:
+    """Return (name_if_stripped, changed, literals)."""
+    name, operator, argument = parse_ref_inner(inner)
+    literals: set[str] = set()
+    if name and operator in {'-', '+'}:
+        literals |= _literal_payloads(argument or '')
+        return name, True, literals
+    if name and (':-' in inner or ':+' in inner):
+        for sep in (':-', ':+'):
+            if sep in inner:
+                literals |= _literal_payloads(inner.split(sep, 1)[1])
+                break
+        return name, True, literals
+    return None, False, literals
 
 
 def strip_defaults_nested(value: str) -> tuple[str, bool, set[str]]:
-    """Rewrite every `${NAME:-…}` (nested defaults OK) to `${NAME}`. Keep `:?` forms.
+    """Rewrite `${NAME:-…}` / `${NAME:+…}` (and `$${}` escapes) to names-only. Keep `:?`.
 
     Returns (cleaned, changed, literal_payloads) — payloads are for scrub sets only.
     """
     changed = False
     literals: set[str] = set()
     chunks = []
-    last = 0
-    for start, end, inner in iter_dollar_refs(value):
-        chunks.append(value[last:start])
-        name, operator, argument = parse_ref_inner(inner)
-        if name and operator == '-':
-            literals |= _literal_payloads(argument or '')
-            chunks.append('${%s}' % name)
-            changed = True
-        elif name and ':-' in inner:
-            # Malformed / odd nesting still carrying a default — names-only, never emit payload.
-            _name, _op, arg = parse_ref_inner(inner)
-            if arg is not None:
-                literals |= _literal_payloads(arg)
-            elif ':-' in inner:
-                literals |= _literal_payloads(inner.split(':-', 1)[1])
-            chunks.append('${%s}' % name)
-            changed = True
-        else:
-            chunks.append(value[start:end])
-        last = end
-    chunks.append(value[last:])
+    index = 0
+    length = len(value)
+    while index < length:
+        # Escaped Compose form $${NAME:-lit} → $${NAME} ($$ becomes literal $).
+        if value.startswith('$$', index) and index + 2 < length and value[index + 2] == '{':
+            end = _scan_brace_end(value, index + 2)
+            if end is not None:
+                inner = value[index + 3:end - 1]
+                name, did, more = _strip_one_ref(inner)
+                literals |= more
+                if did and name:
+                    chunks.append('$${%s}' % name)
+                    changed = True
+                else:
+                    chunks.append(value[index:end])
+                index = end
+                continue
+        if value.startswith('${', index):
+            end = _scan_ref_end(value, index)
+            if end is not None:
+                inner = value[index + 2:end - 1]
+                name, did, more = _strip_one_ref(inner)
+                literals |= more
+                if did and name:
+                    chunks.append('${%s}' % name)
+                    changed = True
+                else:
+                    chunks.append(value[index:end])
+                index = end
+                continue
+        if value.startswith('$$', index):
+            chunks.append('$$')
+            index += 2
+            continue
+        chunks.append(value[index])
+        index += 1
     return ''.join(chunks), changed, literals
 
 
@@ -321,11 +376,19 @@ def sanitize_compose_string(value, report, service, label, ctx, *, do_expand=Tru
     return scrubbed
 
 
+def normalize_mount_path(path) -> str:
+    """Normalize mount paths so trailing `/` or `/.` still match socket checks."""
+    text_path = text(path)
+    if not text_path:
+        return text_path
+    return posixpath.normpath(text_path)
+
+
 def is_docker_socket_path(path) -> bool:
     """True when a bind source or target is a Docker engine socket path."""
     if not path:
         return False
-    text_path = text(path)
+    text_path = normalize_mount_path(path)
     return text_path in profiles.SOCKETS or text_path.endswith('/docker.sock') or text_path == 'docker.sock'
 
 
@@ -401,11 +464,17 @@ def translate_health(name, health, entry, report, ctx):
     test = health.get('test')
     if isinstance(test, str):
         command = ['sh', '-c', sanitize_compose_string(test, report, name, 'healthcheck', ctx)]
-    elif test and test[0] == 'CMD':
+    elif isinstance(test, list) and test and test[0] == 'CMD':
+        if len(test) < 2:
+            report.add(name, 'blocker', 'unsupported healthcheck test %r' % (test,))
+            return
         command = [
             sanitize_compose_string(item, report, name, 'healthcheck', ctx) for item in test[1:]
         ]
-    elif test and test[0] == 'CMD-SHELL':
+    elif isinstance(test, list) and test and test[0] == 'CMD-SHELL':
+        if len(test) < 2:
+            report.add(name, 'blocker', 'unsupported healthcheck test %r' % (test,))
+            return
         command = ['sh', '-c', sanitize_compose_string(test[1], report, name, 'healthcheck', ctx)]
     else:
         report.add(name, 'blocker', 'unsupported healthcheck test %r' % (test,))
@@ -502,7 +571,11 @@ def _emit_command_list(name, label, value, report, ctx):
         return None
     if isinstance(value, str):
         sanitized = sanitize_compose_string(value, report, name, label, ctx)
-        return shlex.split(sanitized)
+        try:
+            return shlex.split(sanitized)
+        except ValueError:
+            report.add(name, 'blocker', '%s has invalid shell quoting' % label)
+            return None
     if isinstance(value, list):
         return [sanitize_compose_string(item, report, name, label, ctx) for item in value]
     report.add(name, 'blocker', '%s must be a string or list' % label)
@@ -617,13 +690,16 @@ def translate_service(name, spec, ctx, report):
     environment = spec.get('environment', {})
     if isinstance(environment, list):
         environment = dict(item.split('=', 1) if '=' in item else (item, None) for item in environment)
-    # Never copy literal Compose environment values or ${NAME:-literal} defaults (may be secrets).
+    # Never copy literal Compose environment values or ${NAME:-/:+literal} (may be secrets).
     entry['env'] = {}
     for key, value in (environment or {}).items():
         if value is None:
             entry['env'][key] = '${%s}' % key
         else:
-            raw = text(value)
+            # Always strip :- / :+ / $${} first, then keep names-only refs or ${KEY}.
+            raw = sanitize_compose_string(
+                text(value), report, name, 'environment %s' % key, ctx, do_expand=False,
+            )
             if not is_reference_expression(raw):
                 entry['env'][key] = '${%s}' % key
                 report.add(
@@ -633,9 +709,7 @@ def translate_service(name, spec, ctx, report):
                     % (key, key),
                 )
             else:
-                entry['env'][key] = sanitize_compose_string(
-                    raw, report, name, 'environment %s' % key, ctx, do_expand=False,
-                )
+                entry['env'][key] = raw
         for match in REFERENCE.finditer(entry['env'][key]):
             ctx['referenced'].setdefault(match.group(1), set()).add((name, match.group(2)))
 
@@ -684,12 +758,16 @@ def translate_service(name, spec, ctx, report):
 
     depends = _depends_names(spec)
     if depends:
-        entry['depends_on'] = depends
+        cleaned_deps = [
+            sanitize_compose_string(dep, report, name, 'depends_on', ctx, do_expand=False)
+            for dep in depends
+        ]
+        entry['depends_on'] = cleaned_deps
         report.add(
             name,
             'note',
             'depends_on (%s) translated; RunSub supervisor waits for dependency health'
-            % ', '.join(depends),
+            % ', '.join(cleaned_deps),
         )
     if 'healthcheck' in spec and isinstance(spec['healthcheck'], dict):
         translate_health(name, spec['healthcheck'], entry, report, ctx)

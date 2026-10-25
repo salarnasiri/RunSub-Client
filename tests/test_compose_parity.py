@@ -386,6 +386,68 @@ services:
             health = result['config']['services'][0].get('healthcheck') or {}
             self.assertNotIn('retries', health)
 
+    def test_socket_dest_path_variants_omitted(self):
+        """P1: /var/run/docker.sock/ and /var/run/docker.sock/. must omit like exact path."""
+        digest = 'sha256:' + 'f' * 64
+        for dest in ('/var/run/docker.sock/', '/var/run/docker.sock/.'):
+            compose = """
+services:
+  eng:
+    image: x:1@%s
+    volumes:
+      - ./engine.sock:%s
+""" % (digest, dest)
+            with tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                (root / 'compose.yml').write_text(compose, encoding='utf-8')
+                (root / 'engine.sock').write_text('', encoding='utf-8')
+                result = run_parity(root / 'compose.yml')
+                self.assertEqual(result['config']['services'], [])
+                self.assertTrue(
+                    any(item['service'] == 'eng' and 'socket' in item['message'].lower() for item in result['findings']),
+                )
+
+    def test_depends_on_and_plus_and_dollar_escape_redacted(self):
+        """P1: depends_on, ${:+}, and $${:-} must not emit secret literals."""
+        compose = """
+services:
+  web:
+    image: nginx:1@sha256:%s
+    depends_on: ["${DEP:-SECRET_SENTINEL}"]
+    environment:
+      A: "${TOKEN:+SECRET_SENTINEL}"
+    env_file: ["$${PATH:-SECRET_SENTINEL}"]
+""" % ('a' * 64)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / 'compose.yml').write_text(compose, encoding='utf-8')
+            result = run_parity(root / 'compose.yml')
+            blob = json.dumps(result['config']) + json.dumps(gap_dict(result)) + json.dumps(result['findings'])
+            self.assertNotIn('SECRET_SENTINEL', blob)
+            web = result['config']['services'][0]
+            self.assertEqual(web['depends_on'], ['${DEP}'])
+            self.assertEqual(web['env']['A'], '${TOKEN}')
+            self.assertEqual(web['env_files'], ['$${PATH}'])
+
+    def test_malformed_healthcheck_and_command_quote_are_blockers(self):
+        """P2: [CMD-SHELL] alone and unterminated quotes → blockers, not crashes."""
+        compose = """
+services:
+  web:
+    image: nginx:1@sha256:%s
+    healthcheck:
+      test: [CMD-SHELL]
+    command: "echo 'unterminated"
+""" % ('c' * 64)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / 'compose.yml').write_text(compose, encoding='utf-8')
+            result = run_parity(root / 'compose.yml')
+            messages = [item['message'] for item in result['findings'] if item['service'] == 'web']
+            self.assertTrue(any('CMD-SHELL' in msg or 'healthcheck' in msg for msg in messages))
+            self.assertTrue(any('quoting' in msg for msg in messages))
+            self.assertNotIn('command', result['config']['services'][0])
+
     def test_destination_docker_socket_bind_omitted(self):
         """Socket target /var/run/docker.sock must block even when source is not named docker.sock."""
         digest = 'sha256:' + 'e' * 64
