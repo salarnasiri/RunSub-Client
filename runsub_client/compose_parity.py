@@ -81,31 +81,53 @@ def scrub_secrets(value, secret_values):
     return result
 
 
-# Schema / finding fields whose values are enums or structural ids — never substring-scrubbed.
-# (A secret literal equal to ``blocker`` / ``internal`` must not rewrite severity or network.)
+# Always-preserved generated / structural fields (never substring-scrubbed).
 SCRUB_SKIP_KEYS = frozenset({
-    'severity', 'network', 'profile', 'restart', 'type', 'project_id',
+    'project_id', 'cap_add', 'cap_drop',
 })
+# Enum fields: preserve only when the value is a valid schema token.
+# Invalid values (e.g. restart holding a late-registered secret) still scrub.
+SCHEMA_ENUM_ALLOW = {
+    'severity': frozenset({'blocker', 'deviation', 'note'}),
+    'network': frozenset({'internal', 'egress'}),
+    'profile': frozenset({'agent', 'deploy', 'service'}),
+    'restart': frozenset({'no', 'unless-stopped', 'on-failure'}),
+    'type': frozenset({'bind', 'volume'}),
+}
 
 
-def scrub_tree(obj, secret_values, *, skip_keys=None):
+def scrub_tree(obj, secret_values, *, skip_keys=None, enum_allow=None):
     """Recursively scrub decoded string leaves (avoids missing JSON-escaped secrets).
 
-    Keys in ``skip_keys`` (default ``SCRUB_SKIP_KEYS``) are copied through unchanged so
-    schema enums cannot be corrupted by an unlucky secret value.
+    - Keys in ``skip_keys`` are copied through unchanged (capabilities, ids).
+    - Keys in ``enum_allow`` keep their value only when it is a valid enum token
+      (so a secret equal to ``blocker`` / ``internal`` cannot rewrite severity/network,
+      while an invalid ``restart`` secret still redacts).
     """
     protected = SCRUB_SKIP_KEYS if skip_keys is None else skip_keys
+    enums = SCHEMA_ENUM_ALLOW if enum_allow is None else enum_allow
     if isinstance(obj, str):
         return scrub_secrets(obj, secret_values)
     if isinstance(obj, list):
-        return [scrub_tree(item, secret_values, skip_keys=protected) for item in obj]
+        return [
+            scrub_tree(item, secret_values, skip_keys=protected, enum_allow=enums)
+            for item in obj
+        ]
     if isinstance(obj, dict):
         out = {}
         for key, value in obj.items():
             if key in protected:
                 out[key] = value
+            elif (
+                key in enums
+                and isinstance(value, str)
+                and value in enums[key]
+            ):
+                out[key] = value
             else:
-                out[key] = scrub_tree(value, secret_values, skip_keys=protected)
+                out[key] = scrub_tree(
+                    value, secret_values, skip_keys=protected, enum_allow=enums,
+                )
         return out
     return obj
 
@@ -389,6 +411,54 @@ def collect_compose_literal_secrets(compose) -> set[str]:
     return found
 
 
+def iter_compose_env_file_paths(compose, project_dir):
+    """Yield resolved paths from service ``env_file`` entries (string or {path: …})."""
+    services = compose.get('services') if isinstance(compose, dict) else None
+    if not isinstance(services, dict):
+        return
+    for spec in services.values():
+        if not isinstance(spec, dict):
+            continue
+        env_file = spec.get('env_file')
+        if env_file is None:
+            continue
+        if isinstance(env_file, (str, dict)):
+            entries = [env_file]
+        elif isinstance(env_file, (list, tuple)):
+            entries = list(env_file)
+        else:
+            continue
+        for item in entries:
+            if isinstance(item, dict):
+                path = item.get('path')
+            else:
+                path = item
+            if not isinstance(path, str) or not path:
+                continue
+            full = Path(path) if Path(path).is_absolute() else (Path(project_dir) / path)
+            yield full
+
+
+def collect_compose_declared_secret_files(compose, project_dir):
+    """Load secret names/values from Compose-declared env_file paths (e.g. .env.secrets).
+
+    Operators may list secret files on the service without also passing ``--env-file``;
+    those values must still seed redaction so command/volume literals cannot leak.
+    """
+    secret_paths = []
+    seen = set()
+    for path in iter_compose_env_file_paths(compose, project_dir):
+        key = str(path)
+        if key in seen:
+            continue
+        seen.add(key)
+        if is_secret_env_path(path) and path.is_file():
+            secret_paths.append(path)
+    if not secret_paths:
+        return set(), set()
+    return _collect_secret_material(secret_paths)
+
+
 def expand_public_nested(raw: str, lookup) -> str:
     """Expand resolved public values; keep unresolved refs as `${NAME}` (never insert :- defaults)."""
     chunks = []
@@ -510,6 +580,41 @@ def is_docker_socket_path(path) -> bool:
     return text_path in profiles.SOCKETS or text_path.endswith('/docker.sock') or text_path == 'docker.sock'
 
 
+def resolve_bind_source(source, project_dir):
+    """Return (normalized, fully_resolved) following symlinks even when dangling."""
+    path = Path(source).expanduser()
+    if not path.is_absolute():
+        path = project_dir / path
+    normalized = Path(os.path.normpath(str(path)))
+    try:
+        fully = normalized.resolve(strict=False)
+    except (OSError, RuntimeError):
+        fully = normalized
+    return normalized, fully
+
+
+def bind_source_is_docker_socket(normalized, fully_resolved) -> bool:
+    """True when a bind source (or any symlink hop) names the engine socket."""
+    candidates = [normalized, fully_resolved, Path(fully_resolved).name, Path(normalized).name]
+    try:
+        current = normalized
+        seen = set()
+        while current.is_symlink():
+            key = str(current)
+            if key in seen:
+                break
+            seen.add(key)
+            target = current.readlink()
+            candidates.append(target)
+            candidates.append(target.name if hasattr(target, 'name') else Path(text(target)).name)
+            nxt = target if Path(target).is_absolute() else (current.parent / target)
+            current = Path(os.path.normpath(str(nxt)))
+            candidates.append(current)
+    except OSError:
+        pass
+    return any(is_docker_socket_path(item) for item in candidates)
+
+
 def duration(value, report, service, label):
     """Compose durations like 30s / 5m pass through; compound values such as 1m30s become seconds."""
     value = text(value)
@@ -563,11 +668,29 @@ def _depends_names(spec):
 
 def _map_network(compose_key, compose_networks, report, service):
     """Map a Compose network key onto RunSub {internal, egress}."""
-    declared = (compose_networks.get(compose_key) or {}) if isinstance(compose_networks, dict) else {}
-    explicit = declared.get('name') if isinstance(declared, dict) else None
+    if not isinstance(compose_key, str):
+        report.add(
+            service,
+            'blocker',
+            'network entry must be a string (got %s)' % gap_repr(compose_key, report.secret_values),
+        )
+        return 'internal'
+    declared = {}
+    if isinstance(compose_networks, dict):
+        raw = compose_networks.get(compose_key)
+        if isinstance(raw, dict):
+            declared = raw
+    explicit = declared.get('name')
+    if explicit is not None and not isinstance(explicit, str):
+        report.add(
+            service,
+            'blocker',
+            'network name must be a string (got %s)' % gap_repr(explicit, report.secret_values),
+        )
+        explicit = None
     candidates = [compose_key, explicit]
     for candidate in candidates:
-        if candidate in {'internal', 'egress'}:
+        if isinstance(candidate, str) and candidate in {'internal', 'egress'}:
             return candidate
     if compose_key in (None, 'default') or compose_key == 'default':
         return 'internal'
@@ -669,17 +792,23 @@ def translate_volume(name, item, entry, ctx, report, expand):
         )
         return
     if kind == 'bind':
-        path = Path(source).expanduser()
-        if not path.is_absolute():
-            path = (ctx['project_dir'] / path)
-        resolved = Path(os.path.normpath(str(path)))
+        normalized, fully_resolved = resolve_bind_source(source, ctx['project_dir'])
+        # Classify sockets before containment so out-of-tree / dangling symlinks still omit.
+        if bind_source_is_docker_socket(normalized, fully_resolved):
+            entry['_socket'] = True
+            report.add(
+                name,
+                'blocker',
+                'Docker socket mounts are rejected (Phase 3 deploy primitive; not emitted)',
+            )
+            return
         project_root = ctx['project_dir'].resolve()
         try:
-            fully_resolved = resolved.resolve()
-            under_project = fully_resolved.is_relative_to(project_root)
-        except FileNotFoundError:
-            fully_resolved = resolved
-            under_project = str(resolved).startswith(str(project_root))
+            under_project = fully_resolved.resolve(strict=False).is_relative_to(project_root)
+        except (OSError, ValueError, FileNotFoundError):
+            under_project = str(fully_resolved).startswith(str(project_root)) or str(normalized).startswith(
+                str(project_root),
+            )
         if not under_project:
             report.add(
                 name,
@@ -688,16 +817,7 @@ def translate_volume(name, item, entry, ctx, report, expand):
                 % gap_repr(source, report.secret_values),
             )
             return
-        src = str(fully_resolved) if resolved.exists() else str(resolved)
-        # Re-check after symlink resolution (e.g. alias.sock → docker.sock).
-        if is_docker_socket_path(src) or is_docker_socket_path(Path(src).name):
-            entry['_socket'] = True
-            report.add(
-                name,
-                'blocker',
-                'Docker socket mounts are rejected (Phase 3 deploy primitive; not emitted)',
-            )
-            return
+        src = str(fully_resolved)
         entry['volumes'].append({
             'type': 'bind',
             'src': src,
@@ -756,13 +876,22 @@ def translate_service(name, spec, ctx, report):
                 'profiles must be a list (got %s)' % gap_repr(profs, report.secret_values),
             )
             return None
-        report.add(
-            name,
-            'note',
-            'skipped: only starts under compose profile(s) %s'
-            % ', '.join(text(item) for item in profs),
-        )
-        return None
+        # Compose keeps services with profiles: []; only non-empty profiles gate startup.
+        if profs:
+            if not all(isinstance(item, str) for item in profs):
+                report.add(
+                    name,
+                    'blocker',
+                    'profiles entries must be strings (got %s)'
+                    % gap_repr(profs, report.secret_values),
+                )
+            report.add(
+                name,
+                'note',
+                'skipped: only starts under compose profile(s) %s'
+                % ', '.join(text(item) for item in profs),
+            )
+            return None
 
     def expand(value, label, strict=True):
         return sanitize_compose_string(value, report, name, label, ctx, do_expand=True, strict=strict)
@@ -879,6 +1008,13 @@ def translate_service(name, spec, ctx, report):
                 'unsupported env_file entry %s' % gap_repr(item, report.secret_values),
             )
             continue
+        if not isinstance(path, str):
+            report.add(
+                name,
+                'blocker',
+                'env_file path must be a string (got %s)' % gap_repr(path, report.secret_values),
+            )
+            continue
         # Prefer project-relative paths; still run through the shared sanitizer.
         entry['env_files'].append(sanitize_compose_string(path, report, name, 'env_file', ctx, do_expand=False))
 
@@ -943,6 +1079,17 @@ def translate_service(name, spec, ctx, report):
         networks = list(raw_networks)
     else:
         networks = coerce_sequence(raw_networks, report, name, 'networks') or ['default']
+    cleaned_networks = []
+    for item in networks:
+        if isinstance(item, str):
+            cleaned_networks.append(item)
+        else:
+            report.add(
+                name,
+                'blocker',
+                'network entry must be a string (got %s)' % gap_repr(item, report.secret_values),
+            )
+    networks = cleaned_networks or ['default']
     if len(networks) > 1:
         report.add(name, 'blocker', 'multiple networks (%s) are not supported' % ', '.join(map(str, networks)))
     entry['network'] = _map_network(networks[0] if networks else 'default', ctx['compose_networks'], report, name)
@@ -1006,8 +1153,16 @@ def translate_service(name, spec, ctx, report):
             'depends_on (%s) translated; RunSub supervisor waits for dependency health'
             % ', '.join(cleaned_deps),
         )
-    if 'healthcheck' in spec and isinstance(spec['healthcheck'], dict):
-        translate_health(name, spec['healthcheck'], entry, report, ctx)
+    if 'healthcheck' in spec:
+        if isinstance(spec['healthcheck'], dict):
+            translate_health(name, spec['healthcheck'], entry, report, ctx)
+        else:
+            report.add(
+                name,
+                'blocker',
+                'healthcheck must be a mapping (got %s)'
+                % gap_repr(spec['healthcheck'], report.secret_values),
+            )
 
     # Unknown keys like labels already blocked above; if present as strings in future HANDLED
     # set, they must also go through sanitize_compose_string — no field-by-field exceptions.
@@ -1167,6 +1322,10 @@ def run_parity(
     public_paths = [path for path in env_paths if not is_secret_env_path(path)]
     secret_paths = [path for path in env_paths if is_secret_env_path(path)]
     secret_names, secret_values = _collect_secret_material(secret_paths)
+    # Also seed from Compose-declared env_file: .env.secrets (no CLI --env-file required).
+    declared_names, declared_values = collect_compose_declared_secret_files(compose, project_dir)
+    secret_names |= declared_names
+    secret_values |= declared_values
     # Register discarded Compose environment literals before any field translation.
     secret_values |= collect_compose_literal_secrets(compose)
 
@@ -1247,6 +1406,24 @@ def run_parity(
     # Late-registered secrets (e.g. command ${:-defaults}) must also scrub project metadata.
     project = scrub_secrets(text(project), all_secrets)
     env_summary = scrub_tree(env_summary, all_secrets)
+    # Re-validate after scrub so corrupted schema fields cannot exit 0 quietly.
+    for service in services:
+        if not service.get('image') or '@sha256:' not in service.get('image', ''):
+            continue
+        try:
+            profiles.validate_service(
+                {**service, 'docker_socket': False},
+                project_id,
+                str(project_dir),
+            )
+        except ValueError as error:
+            message = scrub_secrets('post-scrub schema invalid: %s' % error, all_secrets)
+            findings.append({
+                'service': service.get('name') or 'project',
+                'severity': 'blocker',
+                'message': message,
+            })
+            blocker_count += 1
     return {
         'project': project,
         'services_translated': [item['name'] for item in services],
