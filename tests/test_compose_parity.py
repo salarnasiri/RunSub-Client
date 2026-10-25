@@ -1946,6 +1946,66 @@ services:
             drafted = init_from_compose(root / 'compose.yml', full=True)
             self.assertNotIn(canary, json.dumps(drafted['services_json']) + json.dumps(drafted['gap']))
 
+    def test_double_quote_control_escapes_decode_for_scrub(self):
+        """P1: double-quoted \\a \\b \\f \\v decode like Compose; \\q stays preserved."""
+        digest = 'b' * 64
+        from runsub_client.compose_bootstrap import init_from_compose
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cases = [
+                ('a', '\a'),
+                ('b', '\b'),
+                ('f', '\f'),
+                ('v', '\v'),
+            ]
+            for letter, control in cases:
+                canary = 'CANARY%sSUFFIX' % control
+                (root / '.env.secrets').write_text(
+                    'TOKEN="CANARY\\%sSUFFIX"\n' % letter,
+                    encoding='utf-8',
+                )
+                (root / 'compose.yml').write_text(
+                    """
+services:
+  web:
+    image: nginx:1@sha256:%s
+    env_file: .env.secrets
+    command: ["echo", %s]
+""" % (digest, json.dumps(canary)),
+                    encoding='utf-8',
+                )
+                result = run_parity(root / 'compose.yml')
+                blob = json.dumps(result['config']) + json.dumps(result['findings'])
+                self.assertNotIn('CANARY', blob, msg='\\%s' % letter)
+                self.assertEqual(
+                    result['config']['services'][0]['command'],
+                    ['echo', '${REDACTED}'],
+                    msg='\\%s' % letter,
+                )
+                self.assertGreaterEqual(result['blockers'], 1, msg='\\%s' % letter)
+                loaded = load_parity(root / 'compose.yml', env_files=['.env.secrets'])
+                self.assertNotIn('CANARY', json.dumps(loaded['config']), msg='\\%s' % letter)
+                drafted = init_from_compose(root / 'compose.yml', full=True)
+                self.assertNotIn('CANARY', json.dumps(drafted['services_json']), msg='\\%s' % letter)
+
+            # Unknown \\q must remain preserved and still scrub the Compose value.
+            preserved = 'CANARY\\qSUFFIX'
+            (root / '.env.secrets').write_text('TOKEN="CANARY\\qSUFFIX"\n', encoding='utf-8')
+            (root / 'compose.yml').write_text(
+                """
+services:
+  web:
+    image: nginx:1@sha256:%s
+    env_file: .env.secrets
+    command: ["echo", %s]
+""" % (digest, json.dumps(preserved)),
+                encoding='utf-8',
+            )
+            result = run_parity(root / 'compose.yml')
+            self.assertNotIn('CANARY', json.dumps(result['config']))
+            self.assertEqual(result['config']['services'][0]['command'], ['echo', '${REDACTED}'])
+
     def test_empty_secret_assignment_does_not_crash(self):
         """P1: TOKEN= / TOKEN=   must not IndexError; UTF-8 after OTHER= still scrubs."""
         digest = 'b' * 64

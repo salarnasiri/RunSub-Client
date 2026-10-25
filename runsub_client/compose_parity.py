@@ -517,6 +517,7 @@ def _decode_env_escapes(body: str, quote: str):
         if char == '\\' and index + 1 < length:
             nxt = body[index + 1]
             if quote == '"':
+                # Compose double-quoted env escapes (godotenv / Compose interpolation).
                 if nxt == 'n':
                     prefix = ''.join(out)
                     if prefix:
@@ -526,6 +527,14 @@ def _decode_env_escapes(body: str, quote: str):
                     out.append('\r')
                 elif nxt == 't':
                     out.append('\t')
+                elif nxt == 'a':
+                    out.append('\a')
+                elif nxt == 'b':
+                    out.append('\b')
+                elif nxt == 'f':
+                    out.append('\f')
+                elif nxt == 'v':
+                    out.append('\v')
                 elif nxt == '"':
                     prefix = ''.join(out)
                     if prefix:
@@ -534,7 +543,7 @@ def _decode_env_escapes(body: str, quote: str):
                 elif nxt == '\\':
                     out.append('\\')
                 else:
-                    # Unknown escape: preserve backslash (Compose / dotenv).
+                    # Unknown escape (e.g. \q): preserve backslash as Compose does.
                     out.append('\\')
                     out.append(nxt)
             else:
