@@ -206,12 +206,14 @@ SQLite. Updates gracefully stop a service and restore its last healthy image def
 when startup fails. Rotation of locally referenced secret files is not rolled back.
 No project workload may mount a Docker socket, including deploy-profile services.
 
-Project-scoped deploy (local break-glass CLI; no HTTP control-plane wire yet) pulls
-digest-pinned images, recreates **this** project's labelled services in `depends_on`
-order, health-gates each step, and rolls already-switched services back to
-`service_good` on failure. Status is `idle` / `busy` / `failed` with an exclusive
-lock (concurrent callers get busy; a crash clears a stale busy). Agents never see
-the engine socket and cannot cross projects.
+Project-scoped deploy pulls digest-pinned images, recreates **this** project's
+labelled services in `depends_on` order, health-gates each step, and rolls
+already-switched services back to `service_good` on failure. Status is
+`idle` / `busy` / `failed` with an exclusive lock (concurrent callers get busy;
+a crash clears a stale busy). Agents never see the engine socket and cannot
+cross projects.
+
+Break-glass CLI (no network):
 
 ```sh
 docker compose -f /srv/runsub/your-project/compose.json run --rm services service status
@@ -223,6 +225,81 @@ docker compose -f /srv/runsub/your-project/compose.json run --rm services deploy
 docker compose -f /srv/runsub/your-project/compose.json run --rm services deploy run --pull
 docker compose -f /srv/runsub/your-project/compose.json run --rm services deploy run --skip api --names db,web
 ```
+
+### Loopback deploy API
+
+An optional HTTP listener wraps the same project deploy primitive for host/edge
+callers (for example a CI webhook on the instance). It binds **`127.0.0.1` only**,
+requires `RUNSUB_DEPLOY_API_SECRET` (fail-closed if unset or weak), and never
+mounts a Docker socket into workloads. **Do not** put the secret, listen port, or
+route into agent/job env or mounts — agents stay network-none and must not reach
+this API.
+
+| Method | Path | Result |
+|--------|------|--------|
+| `POST` | `/v1/deploy` | **202** accepted (async) or **409** busy; header `x-deploy-secret` |
+| `GET` | `/v1/deploy/status` | Local `idle` / `busy` / `failed` JSON; same secret header |
+
+Optional JSON body on `POST`: `names` (string list), `skip` (string list), `pull`
+(boolean). No project inventory or credentials belong in the body. The secret must
+be at least 16 characters with mixed non-digit alphabet (placeholders and short
+values are refused at listen time).
+
+The API binds **process** `127.0.0.1` only. Host or edge callers on the instance
+must share that loopback namespace with the serve process. Do **not** publish
+`-p 127.0.0.1:9473:9473` into a bridge-network container: Docker forwards to the
+container eth0 address, not container loopback, so host `curl` never reaches the
+listener. Do **not** use `docker compose run --network …` — Compose v2 rejects
+that flag. On Linux, set `network_mode: host` on a compose **service definition**
+(merge file) so process `127.0.0.1` is the host loopback.
+
+```sh
+export RUNSUB_DEPLOY_API_SECRET='replace-with-a-long-random-secret'
+# optional: RUNSUB_DEPLOY_API_PORT=9473
+install=/srv/runsub/your-project
+
+# Controller image already used by the install `services` service:
+img=$(docker compose -f "$install/compose.json" config --format json \
+  | python3 -c 'import json,sys; print(json.load(sys.stdin)["services"]["services"]["image"])')
+
+# Merge file Compose accepts (network_mode on the service — not `run --network`).
+# Engine published to host loopback only so host-network deploy-api can use DOCKER_HOST.
+cat > "$install/compose.deploy-api.json" <<EOF
+{
+  "services": {
+    "engine": {
+      "ports": ["127.0.0.1:2375:2375"]
+    },
+    "deploy-api": {
+      "image": "$img",
+      "network_mode": "host",
+      "command": ["deploy", "serve"],
+      "environment": {
+        "RUNSUB_DEPLOY_API_SECRET": "\${RUNSUB_DEPLOY_API_SECRET}",
+        "DOCKER_HOST": "tcp://127.0.0.1:2375"
+      },
+      "volumes": [
+        "./client.json:/config/client.json:ro",
+        "./services.json:/config/services.json:ro",
+        "state:/state"
+      ]
+    }
+  }
+}
+EOF
+# Also append the same host→/project bind the `services` service uses (from compose.json).
+
+docker compose -f "$install/compose.json" -f "$install/compose.deploy-api.json" up -d engine deploy-api
+
+curl -sS -X POST http://127.0.0.1:9473/v1/deploy \
+  -H "x-deploy-secret: $RUNSUB_DEPLOY_API_SECRET" \
+  -H 'Content-Type: application/json' \
+  -d '{"pull":true}'
+```
+
+Host-OS alternative (no Compose): when config and state paths already match the
+daemon, run `python3 -m runsub_client.daemon --config /path/to/client.json deploy serve`
+so the listener is on host `127.0.0.1` directly.
 
 ### Observing an existing Compose stack (wrap)
 
