@@ -301,6 +301,91 @@ services:
             self.assertNotIn('SECRET_SENTINEL', blob)
             self.assertEqual(result['config']['services'][0]['image'], 'example:${TOKEN}')
 
+    def test_volume_name_restart_project_defaults_redacted(self):
+        """P1: volume name / restart / project name :- defaults must not leak."""
+        compose = """
+name: demo-${TAG:-SECRET_SENTINEL}
+services:
+  web:
+    image: nginx:1@sha256:%s
+    restart: "${POLICY:-SECRET_SENTINEL}"
+    volumes:
+      - type: volume
+        source: data
+        target: /data
+volumes:
+  data:
+    name: vol-${TAG:-SECRET_SENTINEL}
+""" % ('a' * 64)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / 'compose.yml').write_text(compose, encoding='utf-8')
+            result = run_parity(root / 'compose.yml')
+            blob = json.dumps(result['config']) + json.dumps(gap_dict(result)) + json.dumps(result['findings'])
+            self.assertNotIn('SECRET_SENTINEL', blob)
+            self.assertEqual(result['project'], 'demo-${TAG}')
+            web = result['config']['services'][0]
+            self.assertEqual(web['restart'], '${POLICY}')
+            self.assertEqual(web['volumes'][0]['name'], 'vol-${TAG}')
+
+    def test_gap_messages_use_sanitized_strings_only(self):
+        """P1: malformed volume/port blockers must not echo :- literals."""
+        compose = """
+services:
+  web:
+    image: nginx:1@sha256:%s
+    volumes: ["/app/${TOKEN:-SECRET_SENTINEL}"]
+    ports:
+      - target: "${PORT:-SECRET_SENTINEL}"
+""" % ('b' * 64)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / 'compose.yml').write_text(compose, encoding='utf-8')
+            result = run_parity(root / 'compose.yml')
+            blob = json.dumps(result['config']) + json.dumps(gap_dict(result)) + json.dumps(result['findings'])
+            self.assertNotIn('SECRET_SENTINEL', blob)
+
+    def test_public_env_default_value_does_not_expand_into_image(self):
+        """P1: TAG=${TOKEN:-SECRET} in .env.vars must not become SECRET in image/gap."""
+        compose = """
+services:
+  web:
+    image: example:${TAG}
+"""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / 'compose.yml').write_text(compose, encoding='utf-8')
+            (root / '.env.vars').write_text('TAG=${TOKEN:-SECRET_SENTINEL}\n', encoding='utf-8')
+            result = run_parity(root / 'compose.yml', env_files=[root / '.env.vars'])
+            blob = json.dumps(result['config']) + json.dumps(gap_dict(result)) + json.dumps(result['findings'])
+            self.assertNotIn('SECRET_SENTINEL', blob)
+            self.assertIn('${TAG}', result['config']['services'][0]['image'])
+
+    def test_healthcheck_retries_default_is_blocker_not_crash(self):
+        """P2: healthcheck retries with ${:-} must be a blocker, never ValueError/traceback leak."""
+        compose = """
+services:
+  web:
+    image: nginx:1@sha256:%s
+    healthcheck:
+      test: ["CMD", "true"]
+      retries: "${RETRIES:-SECRET_SENTINEL}"
+""" % ('c' * 64)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / 'compose.yml').write_text(compose, encoding='utf-8')
+            result = run_parity(root / 'compose.yml')
+            blob = json.dumps(result['config']) + json.dumps(gap_dict(result)) + json.dumps(result['findings'])
+            self.assertNotIn('SECRET_SENTINEL', blob)
+            self.assertTrue(
+                any(
+                    item['service'] == 'web' and item['severity'] == 'blocker' and 'retries' in item['message']
+                    for item in result['findings']
+                ),
+            )
+            health = result['config']['services'][0].get('healthcheck') or {}
+            self.assertNotIn('retries', health)
+
     def test_destination_docker_socket_bind_omitted(self):
         """Socket target /var/run/docker.sock must block even when source is not named docker.sock."""
         digest = 'sha256:' + 'e' * 64

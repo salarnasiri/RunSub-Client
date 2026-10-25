@@ -43,10 +43,14 @@ class Report:
         self.secret_values = {value for value in (secret_values or set()) if value}
 
     def add(self, service, severity, message):
+        # Always sanitize findings text so blocker messages never echo :- literals.
+        cleaned, _stripped, literals = strip_defaults_nested(text(message))
+        self.secret_values |= {item for item in literals if item}
+        cleaned = scrub_secrets(cleaned, self.secret_values)
         self.items.append({
             'service': service,
             'severity': severity,
-            'message': scrub_secrets(text(message), self.secret_values),
+            'message': cleaned,
         })
 
     def blockers(self):
@@ -137,26 +141,58 @@ def parse_ref_inner(inner: str):
     return name, None, None
 
 
-def strip_defaults_nested(value: str) -> tuple[str, bool]:
-    """Rewrite every `${NAME:-…}` (nested defaults OK) to `${NAME}`. Keep `:?` forms."""
+def _literal_payloads(argument: str) -> set[str]:
+    """Collect literal default payloads (including nested) for redaction sets."""
+    if not argument:
+        return set()
+    if '${' not in argument:
+        return {argument}
+    payloads = set()
+    last = 0
+    for start, end, inner in iter_dollar_refs(argument):
+        between = argument[last:start]
+        if between:
+            payloads.add(between)
+        _name, operator, nested = parse_ref_inner(inner)
+        if operator == '-' and nested is not None:
+            payloads |= _literal_payloads(nested)
+        last = end
+    tail = argument[last:]
+    if tail:
+        payloads.add(tail)
+    return payloads
+
+
+def strip_defaults_nested(value: str) -> tuple[str, bool, set[str]]:
+    """Rewrite every `${NAME:-…}` (nested defaults OK) to `${NAME}`. Keep `:?` forms.
+
+    Returns (cleaned, changed, literal_payloads) — payloads are for scrub sets only.
+    """
     changed = False
+    literals: set[str] = set()
     chunks = []
     last = 0
     for start, end, inner in iter_dollar_refs(value):
         chunks.append(value[last:start])
-        name, operator, _argument = parse_ref_inner(inner)
+        name, operator, argument = parse_ref_inner(inner)
         if name and operator == '-':
+            literals |= _literal_payloads(argument or '')
             chunks.append('${%s}' % name)
             changed = True
         elif name and ':-' in inner:
             # Malformed / odd nesting still carrying a default — names-only, never emit payload.
+            _name, _op, arg = parse_ref_inner(inner)
+            if arg is not None:
+                literals |= _literal_payloads(arg)
+            elif ':-' in inner:
+                literals |= _literal_payloads(inner.split(':-', 1)[1])
             chunks.append('${%s}' % name)
             changed = True
         else:
             chunks.append(value[start:end])
         last = end
     chunks.append(value[last:])
-    return ''.join(chunks), changed
+    return ''.join(chunks), changed, literals
 
 
 def is_reference_expression(value: str) -> bool:
@@ -232,9 +268,12 @@ def sanitize_compose_string(value, report, service, label, ctx, *, do_expand=Tru
 
     - Strips `${NAME:-literal}` / nested defaults to `${NAME}` (+ blocker; never echoes literal)
     - Optionally expands public env values; keeps unresolved as `${NAME}`
-    - Never expands secret-backed names; scrubs secret values from results
+    - Never expands secret-backed / default-bearing public vars; scrubs secret values from results
     """
-    cleaned, stripped = strip_defaults_nested(text(value))
+    cleaned, stripped, literals = strip_defaults_nested(text(value))
+    if literals:
+        ctx['secret_values'] |= {item for item in literals if item}
+        report.secret_values |= {item for item in literals if item}
     if stripped:
         report.add(
             service,
@@ -245,12 +284,14 @@ def sanitize_compose_string(value, report, service, label, ctx, *, do_expand=Tru
     if not do_expand:
         return cleaned
     secret_refs = sorted({name for name in ref_names(cleaned) if name in ctx['secret_names']})
-    if secret_refs:
+    blocked = ctx.get('blocked_expand_names') or set()
+    blocked_refs = sorted({name for name in ref_names(cleaned) if name in blocked})
+    if secret_refs or blocked_refs:
         report.add(
             service,
             'blocker',
             '%s references secret-backed variable(s) %s; resolve with a non-secret digest map or public env file'
-            % (label, ', '.join(secret_refs)),
+            % (label, ', '.join(secret_refs or blocked_refs)),
         )
         return cleaned
     try:
@@ -259,7 +300,18 @@ def sanitize_compose_string(value, report, service, label, ctx, *, do_expand=Tru
         if strict:
             report.add(service, 'blocker', '%s: %s' % (label, error))
         return cleaned
-    scrubbed = scrub_secrets(expanded, ctx['secret_values'])
+    # Re-strip in case expansion reintroduced a default-bearing string.
+    expanded, again, more_literals = strip_defaults_nested(expanded)
+    if more_literals:
+        ctx['secret_values'] |= {item for item in more_literals if item}
+        report.secret_values |= {item for item in more_literals if item}
+    if again:
+        report.add(
+            service,
+            'blocker',
+            '%s expanded to a value with literal ${:-} default(s); redacted' % label,
+        )
+    scrubbed = scrub_secrets(expanded, ctx['secret_values'] | report.secret_values)
     if scrubbed != expanded:
         report.add(
             service,
@@ -366,7 +418,11 @@ def translate_health(name, health, entry, report, ctx):
             if value:
                 result[key] = value
     if 'retries' in health:
-        result['retries'] = int(health['retries'])
+        raw = sanitize_compose_string(health['retries'], report, name, 'healthcheck retries', ctx)
+        try:
+            result['retries'] = int(raw)
+        except (TypeError, ValueError):
+            report.add(name, 'blocker', 'healthcheck retries %r is not an integer' % raw)
     if 'start_interval' in health:
         report.add(name, 'blocker', 'healthcheck start_interval is not supported')
     entry['healthcheck'] = result
@@ -429,7 +485,9 @@ def translate_volume(name, item, entry, ctx, report, expand):
     declared = ctx['volumes'].get(source)
     if declared is None:
         report.add(name, 'blocker', 'volume %r is not declared at the top level' % source)
-    volume = (declared or {}).get('name') or source
+    volume = source
+    if isinstance(declared, dict) and declared.get('name') is not None:
+        volume = expand(declared['name'], 'volume name')
     entry['volumes'].append({'type': 'volume', 'name': volume, 'dst': target, 'readonly': readonly})
 
 
@@ -495,15 +553,25 @@ def translate_service(name, spec, ctx, report):
     if 'container_name' in spec:
         ctx['renamed'].append(name)
     if 'cpus' in spec:
-        entry['cpus'] = float(spec['cpus'])
+        cpus_raw = expand(spec['cpus'], 'cpus')
+        try:
+            entry['cpus'] = float(cpus_raw)
+        except (TypeError, ValueError):
+            report.add(name, 'blocker', 'cpus %r is not a number' % cpus_raw)
     if 'mem_limit' in spec:
-        entry['memory'] = text(spec['mem_limit']).lower().replace('b', '')
-        if 'memswap_limit' in spec and text(spec['memswap_limit']).lower().replace('b', '') != entry['memory']:
-            report.add(name, 'blocker', 'memswap_limit differs from mem_limit; RunSub always sets them equal')
+        entry['memory'] = expand(spec['mem_limit'], 'mem_limit').lower().replace('b', '')
+        if 'memswap_limit' in spec:
+            swap = expand(spec['memswap_limit'], 'memswap_limit').lower().replace('b', '')
+            if swap != entry['memory']:
+                report.add(name, 'blocker', 'memswap_limit differs from mem_limit; RunSub always sets them equal')
     elif 'memswap_limit' in spec:
         report.add(name, 'blocker', 'memswap_limit without mem_limit')
     if 'pids_limit' in spec:
-        entry['pids_limit'] = int(spec['pids_limit'])
+        raw = expand(spec['pids_limit'], 'pids_limit')
+        try:
+            entry['pids_limit'] = int(raw)
+        except (TypeError, ValueError):
+            report.add(name, 'blocker', 'pids_limit %r is not an integer' % raw)
 
     if 'command' in spec:
         command = _emit_command_list(name, 'command', spec['command'], report, ctx)
@@ -524,6 +592,8 @@ def translate_service(name, spec, ctx, report):
 
     restart = spec.get('restart', 'no')
     restart = 'no' if restart in (False, 'no') else restart
+    if restart not in (False, 'no') and not isinstance(restart, bool):
+        restart = expand(restart, 'restart')
     if restart == 'always':
         report.add(name, 'deviation', "restart 'always' becomes 'unless-stopped'")
         restart = 'unless-stopped'
@@ -689,7 +759,69 @@ def _collect_secret_material(secret_paths):
         for _key, (raw, _literal) in parsed.items():
             if raw:
                 values.add(raw)
+                _cleaned, _stripped, literals = strip_defaults_nested(raw)
+                values |= literals
     return names, values
+
+
+def load_public_lookup(public_paths, process_env, secret_values):
+    """Build a public interpolation lookup that never exposes :- default literals.
+
+    Vars whose raw values contained `${NAME:-literal}` are blocked from expansion
+    (treated like secret-backed) so `TAG=${TOKEN:-SECRET}` cannot become SECRET in images.
+    """
+    blocked = set()
+    raw_map = {}
+    for path in public_paths:
+        parsed = envfile.parse(Path(path).read_text(encoding='utf-8'))
+        for name, (raw, literal) in parsed.items():
+            if literal:
+                raw_map[name] = raw
+                continue
+            cleaned, stripped, literals = strip_defaults_nested(raw)
+            secret_values |= {item for item in literals if item}
+            if stripped:
+                blocked.add(name)
+                continue
+            raw_map[name] = cleaned
+
+    values = {}
+
+    def resolve(name, chain=frozenset()):
+        if name in process_env:
+            candidate = process_env[name]
+            if not isinstance(candidate, str):
+                return text(candidate)
+            cleaned, stripped, literals = strip_defaults_nested(candidate)
+            secret_values |= {item for item in literals if item}
+            if stripped:
+                blocked.add(name)
+                return None
+            return cleaned
+        if name in blocked or name not in raw_map:
+            return None
+        if name in chain:
+            raise ValueError('Circular env reference: ' + name)
+        return expand_public_nested(raw_map[name], lambda other: resolve(other, chain | {name}))
+
+    for name in raw_map:
+        if name in blocked:
+            continue
+        try:
+            resolved = resolve(name)
+        except ValueError:
+            continue
+        if resolved is not None:
+            values[name] = resolved
+
+    def lookup(name):
+        if name in process_env:
+            return resolve(name)
+        if name in blocked:
+            return None
+        return values.get(name)
+
+    return lookup, blocked, secret_values
 
 
 def run_parity(
@@ -715,7 +847,6 @@ def run_parity(
     if not isinstance(compose, dict):
         raise ComposeImportError('compose file must be a mapping')
     project_dir = Path(project_dir).resolve() if project_dir else compose_path.parent
-    project = compose.get('name') or project_dir.name
     env_paths = []
     for item in env_files or []:
         path = Path(item)
@@ -725,10 +856,10 @@ def run_parity(
     secret_paths = [path for path in env_paths if is_secret_env_path(path)]
     secret_names, secret_values = _collect_secret_material(secret_paths)
 
-    # Interpolation uses public env files only. Secret files are names-only (+ redaction set).
     process_env = {} if process_env is None else process_env
-    values = envfile.load([str(p) for p in public_paths], process_env=process_env) if public_paths else {}
-    lookup = lambda name: process_env.get(name) if name in process_env else values.get(name)
+    lookup, blocked_expand_names, secret_values = load_public_lookup(
+        public_paths, process_env, secret_values,
+    )
     digest_map = digests or {}
     if isinstance(digest_map, (str, Path)):
         digest_map = json.loads(Path(digest_map).read_text(encoding='utf-8'))
@@ -737,7 +868,7 @@ def run_parity(
 
     report = Report(secret_values)
     ctx = {
-        'project': project,
+        'project': project_dir.name,
         'project_dir': project_dir,
         'project_id': project_id,
         'lookup': lookup,
@@ -747,9 +878,15 @@ def run_parity(
         'referenced': {},
         'agent_services': set(agent_services or ()),
         'renamed': [],
-        'secret_names': secret_names,
+        'secret_names': secret_names | blocked_expand_names,
         'secret_values': secret_values,
+        'blocked_expand_names': blocked_expand_names,
     }
+    if compose.get('name') is not None:
+        project = sanitize_compose_string(compose['name'], report, 'project', 'project name', ctx)
+    else:
+        project = project_dir.name
+    ctx['project'] = project
     services = []
     for name, spec in (compose.get('services') or {}).items():
         entry = translate_service(name, spec, ctx, report)
