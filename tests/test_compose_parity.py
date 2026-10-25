@@ -1525,6 +1525,153 @@ services:
             loaded = load_parity(root / 'prio.yml')
             self.assertGreaterEqual(loaded['blockers'], 1)
 
+    def test_escaped_single_quote_multiline_secret_scrubs(self):
+        """P1: TOKEN='first\\'value\\nCANARY\\nlast' must scrub canary from findings/emit."""
+        digest = 'b' * 64
+        canary = 'CANARY_REJUDGE_801729'
+        compose = """
+services:
+  web:
+    image: nginx:1@sha256:%s
+    env_file: .env.secrets
+    command: ["echo", "%s"]
+    restart: %s
+""" % (digest, canary, canary)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / '.env.secrets').write_text(
+                "TOKEN='first\\'value\n%s\nlast'\n" % canary,
+                encoding='utf-8',
+            )
+            (root / 'compose.yml').write_text(compose, encoding='utf-8')
+            result = run_parity(root / 'compose.yml')
+            blob = (
+                json.dumps(result['config'])
+                + json.dumps(gap_dict(result))
+                + json.dumps(result['findings'])
+            )
+            self.assertNotIn(canary, blob)
+            self.assertFalse(any('bare key' in item['message'] for item in result['findings']))
+            web = result['config']['services'][0]
+            self.assertEqual(web['command'], ['echo', '${REDACTED}'])
+            self.assertEqual(web['restart'], '${REDACTED}')
+
+            loaded = load_parity(root / 'compose.yml', env_files=['.env.secrets'])
+            self.assertNotIn(canary, json.dumps(loaded['config']) + json.dumps(loaded['findings']))
+            from runsub_client.compose_bootstrap import init_from_compose
+
+            drafted = init_from_compose(root / 'compose.yml', full=True)
+            self.assertNotIn(canary, json.dumps(drafted['services_json']) + json.dumps(drafted['gap']))
+
+    def test_utf8_decode_keeps_prior_secret_lines_for_scrub(self):
+        """P1: TOKEN=canary then invalid UTF-8 must still scrub canary (fail-closed)."""
+        digest = 'b' * 64
+        canary = 'CANARY_REJUDGE_801729'
+        compose = """
+services:
+  web:
+    image: nginx:1@sha256:%s
+    env_file: .env.secrets
+    command: ["echo", "%s"]
+    restart: %s
+""" % (digest, canary, canary)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / '.env.secrets').write_bytes(
+                ('TOKEN=%s\n' % canary).encode('utf-8') + b'BROKEN=\xff\xfe\n',
+            )
+            (root / 'compose.yml').write_text(compose, encoding='utf-8')
+            result = run_parity(root / 'compose.yml')
+            blob = json.dumps(result['config']) + json.dumps(result['findings'])
+            self.assertNotIn(canary, blob)
+            self.assertGreaterEqual(result['blockers'], 1)
+            self.assertTrue(any('invalid UTF-8' in item['message'] for item in result['findings']))
+            self.assertEqual(result['config']['services'][0]['command'], ['echo', '${REDACTED}'])
+            self.assertEqual(result['config']['services'][0]['restart'], '${REDACTED}')
+
+            loaded = load_parity(root / 'compose.yml', env_files=['.env.secrets'])
+            self.assertNotIn(canary, json.dumps(loaded['config']) + json.dumps(loaded['findings']))
+            from runsub_client.compose_bootstrap import init_from_compose
+
+            drafted = init_from_compose(root / 'compose.yml', full=True)
+            self.assertNotIn(canary, json.dumps(drafted['services_json']) + json.dumps(drafted['gap']))
+
+    def test_restart_enum_survives_secret_value_collision(self):
+        """P2: TOKEN=unless-stopped must not scrub restart: unless-stopped / on-failure."""
+        digest = 'b' * 64
+        from runsub_client.compose_bootstrap import init_from_compose
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for policy in ('unless-stopped', 'on-failure'):
+                (root / '.env.secrets').write_text('TOKEN=%s\n' % policy, encoding='utf-8')
+                (root / 'compose.yml').write_text(
+                    """
+services:
+  web:
+    image: nginx:1@sha256:%s
+    env_file: .env.secrets
+    restart: %s
+""" % (digest, policy),
+                    encoding='utf-8',
+                )
+                result = run_parity(root / 'compose.yml')
+                self.assertEqual(result['config']['services'][0]['restart'], policy)
+                self.assertEqual(result['blockers'], 0)
+                loaded = load_parity(root / 'compose.yml', env_files=['.env.secrets'])
+                self.assertEqual(loaded['config']['services'][0]['restart'], policy)
+                self.assertEqual(loaded['blockers'], 0)
+                drafted = init_from_compose(root / 'compose.yml', full=True)
+                self.assertEqual(drafted['services_json']['services'][0]['restart'], policy)
+                self.assertEqual(drafted['blockers'], 0)
+
+    def test_network_internal_true_allowed_priority_true_blocked(self):
+        """P2: networks.private.internal: true is valid; priority: true stays a blocker."""
+        digest = 'b' * 64
+        from runsub_client.compose_bootstrap import init_from_compose
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / 'compose.yml').write_text(
+                """
+networks:
+  private:
+    internal: true
+services:
+  web:
+    image: nginx:1@sha256:%s
+    networks: [private]
+""" % digest,
+                encoding='utf-8',
+            )
+            result = run_parity(root / 'compose.yml')
+            self.assertEqual(result['blockers'], 0)
+            self.assertEqual(result['config']['services'][0]['network'], 'internal')
+            loaded = load_parity(root / 'compose.yml')
+            self.assertEqual(loaded['blockers'], 0)
+            drafted = init_from_compose(root / 'compose.yml', full=True)
+            self.assertEqual(drafted['blockers'], 0)
+
+            (root / 'prio.yml').write_text(
+                """
+services:
+  web:
+    image: nginx:1@sha256:%s
+    networks:
+      default:
+        priority: true
+""" % digest,
+                encoding='utf-8',
+            )
+            prio = run_parity(root / 'prio.yml')
+            self.assertGreaterEqual(prio['blockers'], 1)
+            self.assertTrue(
+                any(
+                    item['severity'] == 'blocker' and 'priority' in item['message']
+                    for item in prio['findings']
+                ),
+            )
+
 
 if __name__ == '__main__':
     unittest.main()

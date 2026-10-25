@@ -151,6 +151,10 @@ def gap_repr(value, secret_values):
 # Compose YAML loader keeps yes/on/true as strings; treat those tokens as invalid
 # typed scalars when a field expects a list/mapping/path (e.g. env_file: true).
 BOOLISH_SCALARS = frozenset({'true', 'false', 'yes', 'no', 'on', 'off'})
+# Compose network definition options that are real booleans (not e.g. priority).
+NETWORK_BOOL_OPTIONS = frozenset({
+    'internal', 'attachable', 'enable_ipv6', 'external', 'ingress',
+})
 
 
 def coerce_sequence(value, report, service, label):
@@ -453,14 +457,18 @@ def iter_compose_env_file_paths(compose, project_dir):
 
 
 def _quote_is_closed(text: str, quote: str) -> bool:
-    """True when ``text`` starts with ``quote`` and contains a matching closer."""
+    """True when ``text`` starts with ``quote`` and contains a matching closer.
+
+    Both double- and single-quoted Compose env values treat ``\\X`` as an escape
+    (so ``TOKEN='first\\'value\\n…\\nlast'`` stays open across lines).
+    """
     if not text.startswith(quote):
         return False
     index = 1
     length = len(text)
     while index < length:
         char = text[index]
-        if quote == '"' and char == '\\':
+        if char == '\\' and index + 1 < length:
             index += 2
             continue
         if char == quote:
@@ -555,6 +563,28 @@ def _parse_secret_env_text_fail_closed(raw_text: str, path_label: str):
     return names, values, errors
 
 
+def _decode_secret_env_bytes(data: bytes, label: str):
+    """Decode secret env bytes; on UTF-8 errors keep prior valid lines for scrub.
+
+    Returns ``(text, errors)``. A decode failure still yields the UTF-8 prefix so
+    earlier ``TOKEN=canary`` lines remain available for redaction.
+    """
+    try:
+        return data.decode('utf-8'), []
+    except UnicodeDecodeError:
+        lines: list[str] = []
+        for raw_line in data.split(b'\n'):
+            if raw_line.endswith(b'\r'):
+                raw_line = raw_line[:-1]
+            try:
+                lines.append(raw_line.decode('utf-8'))
+            except UnicodeDecodeError:
+                break
+        return '\n'.join(lines), [
+            'secret env file %s could not be read (invalid UTF-8)' % label,
+        ]
+
+
 def _collect_secret_material_fail_closed(secret_paths):
     """Names + values from secret env files; never discard earlier lines on parse error."""
     names: set[str] = set()
@@ -563,13 +593,12 @@ def _collect_secret_material_fail_closed(secret_paths):
     for path in secret_paths:
         label = Path(path).name
         try:
-            raw_text = Path(path).read_text(encoding='utf-8')
-        except UnicodeDecodeError:
-            errors.append('secret env file %s could not be read (invalid UTF-8)' % label)
-            continue
+            data = Path(path).read_bytes()
         except OSError:
             errors.append('secret env file %s could not be read' % label)
             continue
+        raw_text, decode_errors = _decode_secret_env_bytes(data, label)
+        errors.extend(decode_errors)
         file_names, file_values, file_errors = _parse_secret_env_text_fail_closed(raw_text, label)
         names |= file_names
         values |= file_values
@@ -735,6 +764,10 @@ def sanitize_compose_string(value, report, service, label, ctx, *, do_expand=Tru
         )
     scrubbed = scrub_secrets(expanded, ctx['secret_values'] | report.secret_values)
     if scrubbed != expanded:
+        # Valid restart enum tokens must survive even when a secret value collides
+        # (TOKEN=unless-stopped with restart: unless-stopped / on-failure).
+        if expanded in profiles.RESTART:
+            return expanded
         report.add(
             service,
             'blocker',
@@ -1187,12 +1220,30 @@ def translate_service(name, spec, ctx, report):
         report.add(name, 'note', 'compose cap_add ignored; RunSub keeps Docker defaults minus NET_RAW')
 
     restart = spec.get('restart', 'no')
-    restart = 'no' if restart in (False, 'no') else restart
-    if restart not in (False, 'no') and not isinstance(restart, bool):
-        restart = expand(restart, 'restart')
-    if restart == 'always':
+    if restart in (False, 'no'):
+        restart = 'no'
+    elif restart == 'always':
         report.add(name, 'deviation', "restart 'always' becomes 'unless-stopped'")
         restart = 'unless-stopped'
+    elif isinstance(restart, str) and restart in profiles.RESTART:
+        # Keep validated enum tokens even when a secret value collides (e.g.
+        # TOKEN=unless-stopped with restart: unless-stopped).
+        pass
+    elif isinstance(restart, bool):
+        report.add(
+            name,
+            'blocker',
+            'restart policy %s is not supported' % gap_repr(restart, report.secret_values),
+        )
+        restart = text(restart)
+    else:
+        restart = expand(restart, 'restart')
+        if restart == 'always':
+            report.add(name, 'deviation', "restart 'always' becomes 'unless-stopped'")
+            restart = 'unless-stopped'
+        elif restart in profiles.RESTART:
+            # Expansion landed on a valid policy — keep it despite secret collision scrub.
+            pass
     if restart not in profiles.RESTART:
         report.add(
             name,
@@ -1343,6 +1394,15 @@ def translate_service(name, spec, ctx, report):
                 continue
             if isinstance(net_opts, dict):
                 for opt_key, opt_val in net_opts.items():
+                    opt_name = opt_key if isinstance(opt_key, str) else text(opt_key)
+                    if opt_name in NETWORK_BOOL_OPTIONS and (
+                        isinstance(opt_val, bool)
+                        or (
+                            isinstance(opt_val, str)
+                            and opt_val.lower() in BOOLISH_SCALARS
+                        )
+                    ):
+                        continue
                     if isinstance(opt_val, bool) or (
                         isinstance(opt_val, str) and opt_val.lower() in BOOLISH_SCALARS
                     ):
@@ -1685,6 +1745,15 @@ def run_parity(
             )
         elif isinstance(net_opts, dict):
             for opt_key, opt_val in net_opts.items():
+                opt_name = opt_key if isinstance(opt_key, str) else text(opt_key)
+                if opt_name in NETWORK_BOOL_OPTIONS and (
+                    isinstance(opt_val, bool)
+                    or (
+                        isinstance(opt_val, str)
+                        and opt_val.lower() in BOOLISH_SCALARS
+                    )
+                ):
+                    continue
                 if isinstance(opt_val, bool) or (
                     isinstance(opt_val, str) and opt_val.lower() in BOOLISH_SCALARS
                 ):
