@@ -88,7 +88,10 @@ Optional offline Compose helpers (PyYAML, not a runtime dependency): thin
 `init --from-compose --full` which translate volumes, ports, healthchecks, and
 env file paths into a `services.json` candidate. Gap reports list missing fields
 and env **names** only — never secret values — and never emit docker.sock /
-deploy-socket services (Phase 3).
+deploy-socket services (Phase 3). Bind sources outside the project root require an
+operator `--bind-map` JSON object (host path → path under the install root) for
+things like SSH key directories, Docker config files, or nested checkouts; unmapped
+outside binds are blockers and are never emitted as escaping host paths.
 
 ## Website control
 

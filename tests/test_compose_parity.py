@@ -2054,6 +2054,371 @@ services:
             drafted = init_from_compose(root / 'compose.yml', full=True)
             self.assertNotIn(canary, json.dumps(drafted['services_json']))
 
+    def test_outside_bind_unmapped_is_blocker_not_emitted(self):
+        """PR-3: host paths outside project root fail closed without --bind-map."""
+        digest = 'a' * 64
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / 'proj'
+            root.mkdir()
+            outside = Path(tmp) / 'home' / '.ssh'
+            outside.mkdir(parents=True)
+            (root / 'compose.yml').write_text(
+                """
+services:
+  agent:
+    image: x:1@sha256:%s
+    volumes: ["%s:/home/node/.ssh:ro"]
+""" % (digest, outside),
+                encoding='utf-8',
+            )
+            result = run_parity(root / 'compose.yml')
+            services = result['config']['services']
+            self.assertEqual(len(services), 1)
+            self.assertEqual(services[0]['volumes'], [])
+            self.assertFalse(any(str(outside) in json.dumps(vol) for vol in services[0].get('volumes', [])))
+            self.assertTrue(
+                any(
+                    item['service'] == 'agent'
+                    and item['severity'] == 'blocker'
+                    and 'outside the project root' in item['message']
+                    and 'bind map' in item['message']
+                    for item in result['findings']
+                ),
+            )
+            # Emitted config must not contain the escaping host path.
+            self.assertNotIn(str(outside.resolve()), json.dumps(result['config']))
+
+    def test_outside_bind_remapped_via_operator_map(self):
+        """PR-3: --bind-map rewrites SSH/docker-config-style binds under project root."""
+        digest = 'b' * 64
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / 'proj'
+            root.mkdir()
+            ssh_dest = root / 'secrets' / 'ssh'
+            ssh_dest.mkdir(parents=True)
+            docker_dest = root / 'secrets' / 'docker-config.json'
+            docker_dest.write_text('{}', encoding='utf-8')
+            outside_ssh = Path(tmp) / 'home' / '.ssh'
+            outside_ssh.mkdir(parents=True)
+            outside_docker = Path(tmp) / 'home' / '.docker' / 'config.json'
+            outside_docker.parent.mkdir(parents=True)
+            outside_docker.write_text('{}', encoding='utf-8')
+            nested = Path(tmp) / 'other-repo'
+            nested.mkdir()
+            nested_dest = root / 'vendor' / 'nested'
+            nested_dest.mkdir(parents=True)
+            bind_map = {
+                str(outside_ssh.resolve()): 'secrets/ssh',
+                str(outside_docker.resolve()): 'secrets/docker-config.json',
+                str(nested.resolve()): 'vendor/nested',
+            }
+            (root / 'binds.json').write_text(json.dumps(bind_map), encoding='utf-8')
+            (root / 'compose.yml').write_text(
+                """
+services:
+  agent:
+    image: x:1@sha256:%s
+    volumes:
+      - %s:/home/node/.ssh:ro
+      - %s:/root/.docker/config.json:ro
+      - %s:%s
+""" % (digest, outside_ssh, outside_docker, nested, nested),
+                encoding='utf-8',
+            )
+            result = load_parity(
+                root / 'compose.yml',
+                bind_map_path=root / 'binds.json',
+            )
+            agent = result['config']['services'][0]
+            srcs = {vol['src'] for vol in agent['volumes']}
+            self.assertEqual(
+                srcs,
+                {
+                    str(ssh_dest.resolve()),
+                    str(docker_dest.resolve()),
+                    str(nested_dest.resolve()),
+                },
+            )
+            self.assertFalse(any('outside the project root' in item['message'] for item in result['findings']))
+            # Fail-closed on sources: remapped src never escapes project (dst may keep a
+            # container path that mirrors a former host absolute path).
+            for vol in agent['volumes']:
+                self.assertTrue(Path(vol['src']).resolve().is_relative_to(root.resolve()))
+                self.assertNotEqual(vol['src'], str(outside_ssh.resolve()))
+                self.assertNotEqual(vol['src'], str(outside_docker.resolve()))
+                self.assertNotEqual(vol['src'], str(nested.resolve()))
+
+            from runsub_client.compose_bootstrap import init_from_compose
+
+            drafted = init_from_compose(
+                root / 'compose.yml',
+                full=True,
+                bind_map_path=root / 'binds.json',
+            )
+            drafted_srcs = {vol['src'] for vol in drafted['services_json']['services'][0]['volumes']}
+            self.assertEqual(drafted_srcs, srcs)
+
+    def test_bind_map_remap_to_docker_sock_omits_service(self):
+        """P1: --bind-map target named docker.sock must omit like a direct socket mount."""
+        digest = 'c' * 64
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / 'proj'
+            root.mkdir()
+            sock_dest = root / 'state' / 'docker.sock'
+            sock_dest.parent.mkdir(parents=True)
+            sock_dest.write_text('', encoding='utf-8')
+            outside = Path(tmp) / 'host' / 'engine.sock'
+            outside.parent.mkdir(parents=True)
+            outside.write_text('', encoding='utf-8')
+            bind_map = {str(outside.resolve()): 'state/docker.sock'}
+            (root / 'binds.json').write_text(json.dumps(bind_map), encoding='utf-8')
+            (root / 'compose.yml').write_text(
+                """
+services:
+  eng:
+    image: x:1@sha256:%s
+    volumes: ["%s:/engine.sock"]
+""" % (digest, outside),
+                encoding='utf-8',
+            )
+            result = load_parity(root / 'compose.yml', bind_map_path=root / 'binds.json')
+            self.assertEqual(result['config']['services'], [])
+            self.assertTrue(
+                any('socket' in item['message'].lower() for item in result['findings']),
+            )
+            blob = json.dumps(result['config'])
+            self.assertNotIn('docker.sock', blob)
+
+            from runsub_client.compose_bootstrap import init_from_compose
+
+            drafted = init_from_compose(
+                root / 'compose.yml',
+                full=True,
+                bind_map_path=root / 'binds.json',
+            )
+            self.assertEqual(drafted['services_json']['services'], [])
+            self.assertNotIn('docker.sock', json.dumps(drafted['services_json']))
+            self.assertTrue(
+                any('socket' in item['message'].lower() for item in drafted['gap']['findings']),
+            )
+
+    def test_bind_map_symlink_to_docker_sock_omits_after_remap(self):
+        """P1: remap target that symlinks to docker.sock must also omit."""
+        digest = 'd' * 64
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / 'proj'
+            root.mkdir()
+            real_sock = root / 'state' / 'docker.sock'
+            real_sock.parent.mkdir(parents=True)
+            real_sock.write_text('', encoding='utf-8')
+            alias = root / 'state' / 'engine.sock'
+            alias.symlink_to(real_sock)
+            outside = Path(tmp) / 'host' / 'alias.sock'
+            outside.parent.mkdir(parents=True)
+            outside.write_text('', encoding='utf-8')
+            (root / 'binds.json').write_text(
+                json.dumps({str(outside.resolve()): 'state/engine.sock'}),
+                encoding='utf-8',
+            )
+            (root / 'compose.yml').write_text(
+                """
+services:
+  eng:
+    image: x:1@sha256:%s
+    volumes: ["%s:/var/run/docker.sock"]
+""" % (digest, outside),
+                encoding='utf-8',
+            )
+            # Destination is already docker.sock — omit before remap; also cover source-only case.
+            result = load_parity(root / 'compose.yml', bind_map_path=root / 'binds.json')
+            self.assertEqual(result['config']['services'], [])
+
+            (root / 'compose.yml').write_text(
+                """
+services:
+  eng:
+    image: x:1@sha256:%s
+    volumes: ["%s:/engine.sock"]
+""" % (digest, outside),
+                encoding='utf-8',
+            )
+            result = load_parity(root / 'compose.yml', bind_map_path=root / 'binds.json')
+            self.assertEqual(result['config']['services'], [])
+            self.assertNotIn('docker.sock', json.dumps(result['config']))
+
+    def test_bind_map_docker_sock_symlink_to_engine_still_omits(self):
+        """P1: map target state/docker.sock→engine.sock must omit (pre-resolve hop)."""
+        digest = 'f' * 64
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / 'proj'
+            root.mkdir()
+            state = root / 'state'
+            state.mkdir()
+            engine = state / 'engine.sock'
+            engine.write_text('', encoding='utf-8')
+            dock = state / 'docker.sock'
+            dock.symlink_to(engine)
+            outside = Path(tmp) / 'host' / 'x.sock'
+            outside.parent.mkdir(parents=True)
+            outside.write_text('', encoding='utf-8')
+            (root / 'binds.json').write_text(
+                json.dumps({str(outside.resolve()): 'state/docker.sock'}),
+                encoding='utf-8',
+            )
+            (root / 'compose.yml').write_text(
+                """
+services:
+  eng:
+    image: x:1@sha256:%s
+    volumes: ["%s:/engine.sock"]
+""" % (digest, outside),
+                encoding='utf-8',
+            )
+            result = load_parity(root / 'compose.yml', bind_map_path=root / 'binds.json')
+            self.assertEqual(result['config']['services'], [])
+            self.assertGreaterEqual(result['blockers'], 1)
+            self.assertTrue(any('socket' in item['message'].lower() for item in result['findings']))
+            self.assertNotIn('engine.sock', json.dumps(result['config']))
+            self.assertNotIn('docker.sock', json.dumps(result['config']))
+
+            from runsub_client.compose_bootstrap import init_from_compose
+
+            drafted = init_from_compose(
+                root / 'compose.yml',
+                full=True,
+                bind_map_path=root / 'binds.json',
+            )
+            self.assertEqual(drafted['services_json']['services'], [])
+            self.assertGreaterEqual(drafted['blockers'], 1)
+            self.assertNotIn('docker.sock', json.dumps(drafted['services_json']))
+            self.assertNotIn('engine.sock', json.dumps(drafted['services_json']))
+
+    def test_bind_map_multihop_alias_through_docker_sock_omits(self):
+        """P1: alias.sock→docker.sock→engine.sock map target must omit on both CLI routes."""
+        digest = '1' * 64
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / 'proj'
+            root.mkdir()
+            state = root / 'state'
+            state.mkdir()
+            engine = state / 'engine.sock'
+            engine.write_text('', encoding='utf-8')
+            dock = state / 'docker.sock'
+            dock.symlink_to(engine)
+            alias = state / 'alias.sock'
+            alias.symlink_to(dock)
+            outside = Path(tmp) / 'host' / 'y.sock'
+            outside.parent.mkdir(parents=True)
+            outside.write_text('', encoding='utf-8')
+            (root / 'binds.json').write_text(
+                json.dumps({str(outside.resolve()): 'state/alias.sock'}),
+                encoding='utf-8',
+            )
+            (root / 'compose.yml').write_text(
+                """
+services:
+  eng:
+    image: x:1@sha256:%s
+    volumes: ["%s:/engine.sock"]
+""" % (digest, outside),
+                encoding='utf-8',
+            )
+            result = load_parity(root / 'compose.yml', bind_map_path=root / 'binds.json')
+            self.assertEqual(result['config']['services'], [])
+            self.assertGreaterEqual(result['blockers'], 1)
+            self.assertTrue(any('socket' in item['message'].lower() for item in result['findings']))
+
+            from runsub_client.compose_bootstrap import init_from_compose
+
+            drafted = init_from_compose(
+                root / 'compose.yml',
+                full=True,
+                bind_map_path=root / 'binds.json',
+            )
+            self.assertEqual(drafted['services_json']['services'], [])
+            self.assertGreaterEqual(drafted['blockers'], 1)
+            self.assertTrue(
+                any('socket' in item['message'].lower() for item in drafted['gap']['findings']),
+            )
+
+    def test_unknown_tilde_user_bind_map_is_compose_import_error(self):
+        """P2: ~missing_user in --bind-map → ComposeImportError, not RuntimeError traceback."""
+        digest = 'e' * 64
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / 'proj'
+            root.mkdir()
+            (root / 'compose.yml').write_text(
+                """
+services:
+  web:
+    image: x:1@sha256:%s
+""" % digest,
+                encoding='utf-8',
+            )
+            (root / 'binds.json').write_text(
+                json.dumps({'~__runsub_judge_missing_user__/keys': 'secrets/ssh'}),
+                encoding='utf-8',
+            )
+            with self.assertRaises(ComposeImportError) as ctx:
+                load_parity(root / 'compose.yml', bind_map_path=root / 'binds.json')
+            self.assertIn('bind map', str(ctx.exception).lower())
+            self.assertIn('home', str(ctx.exception).lower())
+
+            from runsub_client.compose_bootstrap import init_from_compose
+
+            with self.assertRaises(ComposeImportError):
+                init_from_compose(
+                    root / 'compose.yml',
+                    full=True,
+                    bind_map_path=root / 'binds.json',
+                )
+
+    def test_unknown_tilde_user_bind_source_is_compose_import_error(self):
+        """P2: ~missing_user in Compose bind source → ComposeImportError (both APIs)."""
+        digest = '2' * 64
+        missing = '~__runsub_rejudge_missing_user__/keys'
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / 'proj'
+            root.mkdir()
+            (root / 'compose.yml').write_text(
+                """
+services:
+  web:
+    image: x:1@sha256:%s
+    volumes: ["%s:/keys:ro"]
+""" % (digest, missing),
+                encoding='utf-8',
+            )
+            with self.assertRaises(ComposeImportError) as ctx:
+                load_parity(root / 'compose.yml')
+            message = str(ctx.exception).lower()
+            self.assertIn('bind source', message)
+            self.assertIn('home', message)
+            with self.assertRaises(ComposeImportError):
+                run_parity(root / 'compose.yml')
+
+            from runsub_client.compose_bootstrap import init_from_compose
+
+            with self.assertRaises(ComposeImportError) as init_ctx:
+                init_from_compose(root / 'compose.yml', full=True)
+            self.assertIn('home', str(init_ctx.exception).lower())
+
+            # Valid bind-map must not mask Compose-source ~user expand failure.
+            (root / 'secrets' / 'ssh').mkdir(parents=True)
+            (root / 'binds.json').write_text(
+                json.dumps({str((root / 'outside-keys').resolve()): 'secrets/ssh'}),
+                encoding='utf-8',
+            )
+            with self.assertRaises(ComposeImportError) as mapped:
+                load_parity(root / 'compose.yml', bind_map_path=root / 'binds.json')
+            self.assertIn('bind source', str(mapped.exception).lower())
+            with self.assertRaises(ComposeImportError):
+                init_from_compose(
+                    root / 'compose.yml',
+                    full=True,
+                    bind_map_path=root / 'binds.json',
+                )
+
 
 if __name__ == '__main__':
     unittest.main()

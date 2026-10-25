@@ -5,7 +5,9 @@ path, adapted to the current `profiles.validate_service` schema:
 
 - network ∈ {internal, egress}
 - never emit docker_socket / allow_docker_socket (Phase 3); socket mounts are blockers
-- binds must stay under the project directory
+- binds must stay under the project directory (operator ``--bind-map`` remaps
+  host paths such as SSH keys or Docker config into the install root; unmapped
+  outside binds are blockers and are never emitted)
 - depends_on is translated (runtime enforces health waits)
 - environment values stay as Compose `${NAME}` refs — secret file values never
   appear in the gap report or emitted config
@@ -23,6 +25,7 @@ import shlex
 from pathlib import Path
 
 from . import envfile, profiles
+from .bind_rewrite import load_bind_map, normalize_bind_map, rewrite_bind_source
 from .compose_import import ComposeImportError, apply_digest, load_compose_yaml
 
 HANDLED = {
@@ -979,10 +982,19 @@ def is_docker_socket_path(path) -> bool:
 
 
 def resolve_bind_source(source, project_dir):
-    """Return (normalized, fully_resolved) following symlinks even when dangling."""
-    path = Path(source).expanduser()
+    """Return (normalized, fully_resolved) following symlinks even when dangling.
+
+    Unknown ``~user`` home expansion becomes ``ComposeImportError`` (CLI exit 2),
+    matching bind-map key/target handling — never an uncaught RuntimeError.
+    """
+    try:
+        path = Path(source).expanduser()
+    except RuntimeError as error:
+        raise ComposeImportError(
+            'bind source could not expand home directory (%r)' % (source,),
+        ) from error
     if not path.is_absolute():
-        path = project_dir / path
+        path = Path(project_dir) / path
     normalized = Path(os.path.normpath(str(path)))
     try:
         fully = normalized.resolve(strict=False)
@@ -1215,22 +1227,50 @@ def translate_volume(name, item, entry, ctx, report, expand):
                 'Docker socket mounts are rejected (Phase 3 deploy primitive; not emitted)',
             )
             return
-        project_root = ctx['project_dir'].resolve()
-        try:
-            under_project = fully_resolved.resolve(strict=False).is_relative_to(project_root)
-        except (OSError, ValueError, FileNotFoundError):
-            under_project = str(fully_resolved).startswith(str(project_root)) or str(normalized).startswith(
-                str(project_root),
-            )
-        if not under_project:
+        src, reason = rewrite_bind_source(
+            source,
+            ctx['project_dir'],
+            ctx.get('bind_map'),
+        )
+        if reason == 'unmapped':
             report.add(
                 name,
                 'blocker',
-                'bind source %s is outside the project root; remap under the install root or supply an operator map'
+                'bind source %s is outside the project root; remap under the install root '
+                'or supply an operator bind map (--bind-map)'
                 % gap_repr(source, report.secret_values),
             )
             return
-        src = str(fully_resolved)
+        if reason == 'expand_error':
+            report.add(
+                name,
+                'blocker',
+                'bind source %s could not expand home directory'
+                % gap_repr(source, report.secret_values),
+            )
+            return
+        if reason == 'map_escape' or not src:
+            report.add(
+                name,
+                'blocker',
+                'bind map for %s resolves outside the project root'
+                % gap_repr(source, report.secret_values),
+            )
+            return
+        # P1: remapped project paths (and symlink hops) that name docker.sock must omit —
+        # never emit a socket bind just because the Compose source itself was not sock-named.
+        remapped_norm, remapped_full = resolve_bind_source(src, ctx['project_dir'])
+        if (
+            is_docker_socket_path(src)
+            or bind_source_is_docker_socket(remapped_norm, remapped_full)
+        ):
+            entry['_socket'] = True
+            report.add(
+                name,
+                'blocker',
+                'Docker socket mounts are rejected (Phase 3 deploy primitive; not emitted)',
+            )
+            return
         entry['volumes'].append({
             'type': 'bind',
             'src': src,
@@ -1860,6 +1900,7 @@ def run_parity(
     env_files=None,
     env_examples=None,
     digests=None,
+    bind_map=None,
     agent_services=None,
     project_id=DEFAULT_PROJECT_ID,
     process_env=None,
@@ -1869,6 +1910,10 @@ def run_parity(
     Returns dict with keys: project, services (list), config (emit doc), findings,
     blockers (int), env (summary), services_translated.
     Never includes env secret values in findings or config.
+
+    ``bind_map`` is an optional operator map of host bind sources → project-scoped
+    paths (see ``bind_rewrite``). Outside-project binds without a map entry are
+    blockers and are never emitted.
     """
     compose_path = Path(compose_path).resolve()
     compose = load_compose_yaml(compose_path)
@@ -1901,7 +1946,20 @@ def run_parity(
         if not isinstance(digest_map, dict):
             raise ComposeImportError('digests file must be a JSON object')
 
+    bind_lookup = {}
+    bind_map_errors = []
+    if bind_map:
+        try:
+            if isinstance(bind_map, (str, Path)):
+                bind_lookup = normalize_bind_map(load_bind_map(bind_map), project_dir)
+            else:
+                bind_lookup = normalize_bind_map(bind_map, project_dir)
+        except (OSError, ValueError, RuntimeError, json.JSONDecodeError) as error:
+            bind_map_errors.append('bind map could not be loaded: %s' % error)
+
     report = Report(secret_values)
+    for message in bind_map_errors:
+        report.add('project', 'blocker', message)
     for message in secret_file_errors:
         report.add('env', 'blocker', message)
     for message in public_file_errors:
@@ -1960,6 +2018,7 @@ def run_parity(
         'volumes': compose.get('volumes') if isinstance(compose.get('volumes'), dict) else {},
         'compose_networks': compose_networks if isinstance(compose_networks, dict) else {},
         'digests': digest_map,
+        'bind_map': bind_lookup,
         'referenced': {},
         'agent_services': set(agent_services or ()),
         'renamed': [],
@@ -2077,6 +2136,7 @@ def load_parity(
     compose_path,
     *,
     digests_path=None,
+    bind_map_path=None,
     project_dir=None,
     env_files=None,
     env_examples=None,
@@ -2088,12 +2148,23 @@ def load_parity(
         digests = json.loads(Path(digests_path).read_text(encoding='utf-8'))
         if not isinstance(digests, dict):
             raise ComposeImportError('digests file must be a JSON object')
+    bind_map = None
+    if bind_map_path:
+        try:
+            bind_map = load_bind_map(bind_map_path)
+            # Normalize early so unknown ~user keys fail as ComposeImportError (CLI exit 2),
+            # not an uncaught RuntimeError traceback during translate.
+            project = Path(project_dir).resolve() if project_dir else Path(compose_path).resolve().parent
+            bind_map = normalize_bind_map(bind_map, project)
+        except (OSError, ValueError, RuntimeError, json.JSONDecodeError) as error:
+            raise ComposeImportError('bind map could not be loaded: %s' % error) from error
     return run_parity(
         compose_path,
         project_dir=project_dir,
         env_files=env_files,
         env_examples=env_examples,
         digests=digests,
+        bind_map=bind_map,
         agent_services=agent_services,
         project_id=project_id,
     )
