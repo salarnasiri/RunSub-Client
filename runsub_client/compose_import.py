@@ -105,11 +105,25 @@ def gap_report(compose: dict, digests: dict[str, str] | None = None) -> dict:
     }
 
 
-def load_compose_gap(path, digests_path=None) -> dict:
+def load_compose_yaml(path) -> dict:
+    """Load Compose YAML without echoing secret-bearing source lines on parse failure."""
     yaml = _require_yaml()
-    compose = yaml.safe_load(Path(path).read_text(encoding='utf-8'))
+    compose_path = Path(path)
+    try:
+        source = compose_path.read_text(encoding='utf-8')
+    except OSError as error:
+        raise ComposeImportError('compose file could not be read') from error
+    try:
+        compose = yaml.safe_load(source)
+    except yaml.YAMLError:
+        raise ComposeImportError('compose file could not be parsed (YAML syntax error)') from None
     if not isinstance(compose, dict):
         raise ComposeImportError('compose file must be a mapping')
+    return compose
+
+
+def load_compose_gap(path, digests_path=None) -> dict:
+    compose = load_compose_yaml(path)
     digests = {}
     if digests_path:
         digests = json.loads(Path(digests_path).read_text(encoding='utf-8'))

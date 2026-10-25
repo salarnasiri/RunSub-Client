@@ -23,7 +23,7 @@ import shlex
 from pathlib import Path
 
 from . import envfile, profiles
-from .compose_import import ComposeImportError, apply_digest, _require_yaml
+from .compose_import import ComposeImportError, apply_digest, load_compose_yaml
 
 HANDLED = {
     'image', 'build', 'container_name', 'cpus', 'mem_limit', 'memswap_limit', 'env_file',
@@ -295,6 +295,55 @@ def is_reference_expression(value: str) -> bool:
             continue
         return False
     return True
+
+
+def _register_secret_literal(value, *buckets) -> None:
+    """Add a non-empty string literal to every secret scrub bucket."""
+    if not value or not isinstance(value, str):
+        return
+    for bucket in buckets:
+        bucket.add(value)
+
+
+def collect_compose_literal_secrets(compose) -> set[str]:
+    """Pre-scan Compose for discarded environment literals (and :- / :+ payloads).
+
+    Literal ``environment: {TOKEN: 'SECRET…'}`` values must enter the scrub set
+    *before* volumes/ports/command are translated, or gap ``%r`` / emit can leak them.
+    """
+    found: set[str] = set()
+    services = compose.get('services') if isinstance(compose, dict) else None
+    if not isinstance(services, dict):
+        return found
+    for spec in services.values():
+        if not isinstance(spec, dict):
+            continue
+        environment = spec.get('environment')
+        if environment is None:
+            continue
+        values = []
+        if isinstance(environment, dict):
+            values = list(environment.values())
+        elif isinstance(environment, list):
+            for item in environment:
+                if isinstance(item, str) and '=' in item:
+                    values.append(item.split('=', 1)[1])
+                elif isinstance(item, str):
+                    continue
+                else:
+                    values.append(item)
+        for value in values:
+            if value is None:
+                continue
+            raw = text(value)
+            cleaned, _changed, literals = strip_defaults_nested(raw)
+            for item in literals:
+                _register_secret_literal(item, found)
+            if cleaned and not is_reference_expression(cleaned):
+                _register_secret_literal(cleaned, found)
+                if raw != cleaned:
+                    _register_secret_literal(raw, found)
+    return found
 
 
 def expand_public_nested(raw: str, lookup) -> str:
@@ -749,24 +798,61 @@ def translate_service(name, spec, ctx, report):
     env_files = [env_files] if isinstance(env_files, (str, dict)) else list(env_files or [])
     entry['env_files'] = []
     for item in env_files:
-        path = item['path'] if isinstance(item, dict) else item
+        if isinstance(item, dict):
+            path = item.get('path')
+            if path is None:
+                report.add(name, 'blocker', 'env_file entry is missing path')
+                continue
+        elif isinstance(item, str):
+            path = item
+        else:
+            report.add(
+                name,
+                'blocker',
+                'unsupported env_file entry %s' % gap_repr(item, report.secret_values),
+            )
+            continue
         # Prefer project-relative paths; still run through the shared sanitizer.
         entry['env_files'].append(sanitize_compose_string(path, report, name, 'env_file', ctx, do_expand=False))
 
     environment = spec.get('environment', {})
     if isinstance(environment, list):
-        environment = dict(item.split('=', 1) if '=' in item else (item, None) for item in environment)
+        parsed = {}
+        for item in environment:
+            if not isinstance(item, str):
+                report.add(
+                    name,
+                    'blocker',
+                    'unsupported environment entry %s' % gap_repr(item, report.secret_values),
+                )
+                continue
+            if '=' in item:
+                key, value = item.split('=', 1)
+            else:
+                key, value = item, None
+            parsed[key] = value
+        environment = parsed
+    elif environment is None:
+        environment = {}
+    elif not isinstance(environment, dict):
+        report.add(name, 'blocker', 'environment must be a mapping or list')
+        environment = {}
     # Never copy literal Compose environment values or ${NAME:-/:+literal} (may be secrets).
     entry['env'] = {}
     for key, value in (environment or {}).items():
         if value is None:
             entry['env'][key] = '${%s}' % key
         else:
+            original = text(value)
             # Always strip :- / :+ / $${} first, then keep names-only refs or ${KEY}.
             raw = sanitize_compose_string(
-                text(value), report, name, 'environment %s' % key, ctx, do_expand=False,
+                original, report, name, 'environment %s' % key, ctx, do_expand=False,
             )
             if not is_reference_expression(raw):
+                # Discarded literals must join the scrub set for later volume/port/command gaps.
+                _register_secret_literal(original, ctx['secret_values'], report.secret_values)
+                if raw and raw != original:
+                    _register_secret_literal(raw, ctx['secret_values'], report.secret_values)
                 entry['env'][key] = '${%s}' % key
                 report.add(
                     name,
@@ -1001,11 +1087,8 @@ def run_parity(
     blockers (int), env (summary), services_translated.
     Never includes env secret values in findings or config.
     """
-    yaml = _require_yaml()
     compose_path = Path(compose_path).resolve()
-    compose = yaml.safe_load(compose_path.read_text(encoding='utf-8'))
-    if not isinstance(compose, dict):
-        raise ComposeImportError('compose file must be a mapping')
+    compose = load_compose_yaml(compose_path)
     project_dir = Path(project_dir).resolve() if project_dir else compose_path.parent
     env_paths = []
     for item in env_files or []:
@@ -1015,6 +1098,8 @@ def run_parity(
     public_paths = [path for path in env_paths if not is_secret_env_path(path)]
     secret_paths = [path for path in env_paths if is_secret_env_path(path)]
     secret_names, secret_values = _collect_secret_material(secret_paths)
+    # Register discarded Compose environment literals before any field translation.
+    secret_values |= collect_compose_literal_secrets(compose)
 
     process_env = {} if process_env is None else process_env
     lookup, blocked_expand_names, secret_values = load_public_lookup(
@@ -1032,8 +1117,8 @@ def run_parity(
         'project_dir': project_dir,
         'project_id': project_id,
         'lookup': lookup,
-        'volumes': compose.get('volumes') or {},
-        'compose_networks': compose.get('networks') or {},
+        'volumes': compose.get('volumes') if isinstance(compose.get('volumes'), dict) else {},
+        'compose_networks': compose.get('networks') if isinstance(compose.get('networks'), dict) else {},
         'digests': digest_map,
         'referenced': {},
         'agent_services': set(agent_services or ()),
@@ -1048,7 +1133,11 @@ def run_parity(
         project = project_dir.name
     ctx['project'] = project
     services = []
-    for name, spec in (compose.get('services') or {}).items():
+    services_raw = compose.get('services') or {}
+    if not isinstance(services_raw, dict):
+        report.add('project', 'blocker', 'compose services must be a mapping')
+        services_raw = {}
+    for name, spec in services_raw.items():
         entry = translate_service(name, spec, ctx, report)
         if entry:
             services.append(entry)
@@ -1079,10 +1168,11 @@ def run_parity(
         'allow_egress': any(item.get('network') == 'egress' for item in services),
         'services': services,
     }
-    # Scrub decoded string leaves (JSON.dumps substring scrub misses escaped quotes/backslashes).
-    config = scrub_tree(config, secret_values)
+    # Scrub with the full set (env files + discarded Compose literals collected during translate).
+    all_secrets = secret_values | ctx['secret_values'] | report.secret_values
+    config = scrub_tree(config, all_secrets)
     services = config['services']
-    findings = scrub_tree(report.items, secret_values)
+    findings = scrub_tree(report.items, all_secrets)
     return {
         'project': project,
         'services_translated': [item['name'] for item in services],

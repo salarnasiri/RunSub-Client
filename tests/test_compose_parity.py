@@ -9,6 +9,7 @@ try:
 except ImportError:
     HAS_YAML = False
 
+from runsub_client.compose_import import ComposeImportError
 from runsub_client.compose_parity import (
     gap_dict,
     gap_repr,
@@ -171,6 +172,119 @@ services:
             self.assertNotIn('SECRET_SENTINEL', json.dumps(result['findings']))
             self.assertTrue(
                 any('redacted' in item['message'] for item in result['findings'] if item['service'] == 'web'),
+            )
+
+    def test_literal_env_backslash_registers_for_volume_scrub(self):
+        """P1: literal env TOKEN seeds scrub so volume/port/command gaps cannot leak it.
+
+        Covers API + load_parity + init --full (both CLI routes).
+        """
+        secret = 'SECRET_SENTINEL\\suffix'
+        compose = """
+services:
+  web:
+    image: nginx:1@sha256:%s
+    environment:
+      TOKEN: '%s'
+    volumes: [%s]
+    ports:
+      - target: %s
+    command: [%s]
+    healthcheck:
+      test: [%s]
+""" % ('b' * 64, secret, json.dumps(secret), json.dumps(secret), json.dumps(secret), json.dumps(secret))
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / 'compose.yml').write_text(compose, encoding='utf-8')
+
+            result = run_parity(root / 'compose.yml')
+            blob = (
+                json.dumps(result['config'])
+                + json.dumps(gap_dict(result))
+                + json.dumps(result['findings'])
+            )
+            self.assertNotIn('SECRET_SENTINEL', blob)
+            self.assertEqual(result['config']['services'][0]['env']['TOKEN'], '${TOKEN}')
+            self.assertTrue(
+                any('malformed volume' in item['message'] for item in result['findings']),
+            )
+
+            loaded = load_parity(root / 'compose.yml')
+            self.assertNotIn('SECRET_SENTINEL', json.dumps(loaded['findings']) + json.dumps(gap_dict(loaded)))
+            self.assertNotIn('SECRET_SENTINEL', json.dumps(loaded['config']))
+
+            from runsub_client.compose_bootstrap import init_from_compose
+
+            out = root / 'drafts'
+            drafted = init_from_compose(root / 'compose.yml', out_dir=out, full=True)
+            self.assertNotIn('SECRET_SENTINEL', (out / 'compose-gap.json').read_text(encoding='utf-8'))
+            self.assertNotIn('SECRET_SENTINEL', (out / 'services.json').read_text(encoding='utf-8'))
+            self.assertNotIn('SECRET_SENTINEL', json.dumps(drafted))
+
+    def test_yaml_parse_error_does_not_echo_secret_source(self):
+        """P1: YAML ParserError/ScannerError become ComposeImportError without source secrets."""
+        bad = "services:\n  web:\n    environment: [TOKEN=SECRET_SENTINEL\\suffix\n"
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / 'compose.yml').write_text(bad, encoding='utf-8')
+            with self.assertRaises(ComposeImportError) as raised:
+                run_parity(root / 'compose.yml')
+            message = str(raised.exception)
+            self.assertNotIn('SECRET_SENTINEL', message)
+            self.assertIn('YAML syntax error', message)
+            # Both CLI routes share load_parity / load_compose_yaml.
+            with self.assertRaises(ComposeImportError) as raised_load:
+                load_parity(root / 'compose.yml')
+            self.assertNotIn('SECRET_SENTINEL', str(raised_load.exception))
+
+            from runsub_client.compose_bootstrap import init_from_compose
+            from runsub_client.compose_import import load_compose_gap
+
+            with self.assertRaises(ComposeImportError) as raised_gap:
+                load_compose_gap(root / 'compose.yml')
+            self.assertNotIn('SECRET_SENTINEL', str(raised_gap.exception))
+            with self.assertRaises(ComposeImportError) as raised_init:
+                init_from_compose(root / 'compose.yml', full=True)
+            self.assertNotIn('SECRET_SENTINEL', str(raised_init.exception))
+
+    def test_invalid_services_list_and_env_file_are_blockers(self):
+        """P2: services: [web] and env_file without path → blockers, not AttributeError/KeyError."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / 'list-services.yml').write_text('services: [web]\n', encoding='utf-8')
+            listed = run_parity(root / 'list-services.yml')
+            self.assertEqual(listed['config']['services'], [])
+            self.assertTrue(
+                any(
+                    item['severity'] == 'blocker' and 'services must be a mapping' in item['message']
+                    for item in listed['findings']
+                ),
+            )
+
+            compose = """
+services:
+  web:
+    image: nginx:1@sha256:%s
+    env_file:
+      - required: false
+""" % ('d' * 64)
+            (root / 'compose.yml').write_text(compose, encoding='utf-8')
+            result = run_parity(root / 'compose.yml')
+            self.assertTrue(
+                any(
+                    item['severity'] == 'blocker' and 'env_file' in item['message'] and 'path' in item['message']
+                    for item in result['findings']
+                    if item['service'] == 'web'
+                ),
+            )
+            # CLI routes
+            loaded = load_parity(root / 'compose.yml')
+            self.assertTrue(any('env_file' in item['message'] for item in loaded['findings']))
+            from runsub_client.compose_bootstrap import init_from_compose
+
+            drafted = init_from_compose(root / 'list-services.yml', full=True)
+            self.assertTrue(
+                any('services must be a mapping' in item['message'] for item in drafted['gap']['findings']),
             )
 
     def test_literal_default_in_env_expression_redacted(self):
