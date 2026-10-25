@@ -119,6 +119,95 @@ class ComposeParityTests(unittest.TestCase):
             runner = next(item for item in result['config']['services'] if item['name'] == 'runner')
             self.assertEqual(runner['env']['TOKEN'], '${TOKEN:?set TOKEN}')
 
+    def test_secret_interpolated_into_image_never_leaks(self):
+        """P1: image: example:${TOKEN} with TOKEN in .env.secrets must not emit the sentinel."""
+        compose = """
+services:
+  web:
+    image: example:${TOKEN}
+"""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / 'compose.yml').write_text(compose, encoding='utf-8')
+            (root / '.env.secrets').write_text('TOKEN=SECRET_SENTINEL\n', encoding='utf-8')
+            result = run_parity(
+                root / 'compose.yml',
+                env_files=[root / '.env.secrets'],
+            )
+            blob = json.dumps(result['config']) + json.dumps(gap_dict(result)) + json.dumps(result['findings'])
+            self.assertNotIn('SECRET_SENTINEL', blob)
+            web = result['config']['services'][0]
+            self.assertIn('${TOKEN}', web['image'])
+            self.assertTrue(
+                any(
+                    item['severity'] == 'blocker' and 'secret-backed' in item['message']
+                    for item in result['findings']
+                    if item['service'] == 'web'
+                ),
+            )
+
+    def test_literal_environment_secret_redacted(self):
+        """P1: literal Compose environment values are not copied into services.json."""
+        compose = """
+services:
+  web:
+    image: nginx:1.27@sha256:%s
+    environment:
+      TOKEN: SECRET_SENTINEL
+""" % ('a' * 64)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / 'compose.yml').write_text(compose, encoding='utf-8')
+            result = run_parity(root / 'compose.yml')
+            web = result['config']['services'][0]
+            self.assertEqual(web['env']['TOKEN'], '${TOKEN}')
+            self.assertNotIn('SECRET_SENTINEL', json.dumps(result['config']))
+            self.assertNotIn('SECRET_SENTINEL', json.dumps(result['findings']))
+            self.assertTrue(
+                any('redacted' in item['message'] for item in result['findings'] if item['service'] == 'web'),
+            )
+
+    def test_mixed_reference_operators_do_not_crash_env_parity(self):
+        """P2: mixed ${NAME} and ${NAME:-default} must not TypeError on sort."""
+        compose = """
+services:
+  web:
+    image: nginx:1.27@sha256:%s
+    environment:
+      A: ${TOKEN}
+      B: ${TOKEN:-fallback}
+""" % ('b' * 64)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / 'compose.yml').write_text(compose, encoding='utf-8')
+            (root / '.env.vars').write_text('TOKEN=public\n', encoding='utf-8')
+            result = run_parity(root / 'compose.yml', env_files=[root / '.env.vars'])
+            self.assertIsInstance(result['findings'], list)
+            web = result['config']['services'][0]
+            self.assertEqual(web['env']['A'], '${TOKEN}')
+            self.assertEqual(web['env']['B'], '${TOKEN:-fallback}')
+
+    def test_null_command_and_numeric_port_are_blockers(self):
+        """P2: command: null and ports: [8080] become blockers, not exceptions."""
+        compose = """
+services:
+  web:
+    image: nginx:1.27@sha256:%s
+    command: null
+    entrypoint: null
+    ports: [8080]
+""" % ('c' * 64)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / 'compose.yml').write_text(compose, encoding='utf-8')
+            result = run_parity(root / 'compose.yml')
+            messages = [item['message'] for item in result['findings'] if item['service'] == 'web']
+            self.assertTrue(any('command is null' in msg for msg in messages))
+            self.assertTrue(any('entrypoint is null' in msg for msg in messages))
+            self.assertTrue(any("port '8080'" in msg or 'port "8080"' in msg or "port '8080'" in msg for msg in messages))
+            self.assertNotIn('command', result['config']['services'][0])
+            self.assertEqual(result['config']['services'][0]['ports'], ['8080'])
+
     def test_missing_required_variable_is_a_blocker(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

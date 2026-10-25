@@ -7,7 +7,7 @@ path, adapted to the current `profiles.validate_service` schema:
 - never emit docker_socket / allow_docker_socket (Phase 3); socket mounts are blockers
 - binds must stay under the project directory
 - depends_on is translated (runtime enforces health waits)
-- environment values stay as Compose text / `${NAME}` refs — secret file values never
+- environment values stay as Compose `${NAME}` refs — secret file values never
   appear in the gap report or emitted config
 
 Not project discovery. Source of truth remains runsub.yaml. PyYAML is a dev-only
@@ -31,16 +31,22 @@ HANDLED = {
     'read_only', 'pids_limit', 'cap_add',
 }
 SIMPLE_DURATION = re.compile(r'^[1-9][0-9]{0,3}[sm]$')
+# Operator group may be None (${NAME}) or '-' / '?' (${NAME:-x} / ${NAME:?msg}).
 REFERENCE = re.compile(r'\$\{([A-Za-z_][A-Za-z0-9_]*)(?::?([-?])([^}]*))?\}')
 DEFAULT_PROJECT_ID = '00000000-0000-4000-8000-000000000001'
 
 
 class Report:
-    def __init__(self):
+    def __init__(self, secret_values=None):
         self.items = []
+        self.secret_values = {value for value in (secret_values or set()) if value}
 
     def add(self, service, severity, message):
-        self.items.append({'service': service, 'severity': severity, 'message': message})
+        self.items.append({
+            'service': service,
+            'severity': severity,
+            'message': scrub_secrets(text(message), self.secret_values),
+        })
 
     def blockers(self):
         return [item for item in self.items if item['severity'] == 'blocker']
@@ -48,6 +54,27 @@ class Report:
 
 def text(value):
     return value if isinstance(value, str) else str(value)
+
+
+def scrub_secrets(value, secret_values):
+    """Replace known secret substrings so findings/config never echo env file values."""
+    result = text(value)
+    for secret in sorted(secret_values, key=len, reverse=True):
+        if secret and secret in result:
+            result = result.replace(secret, '${REDACTED}')
+    return result
+
+
+def is_secret_env_path(path) -> bool:
+    name = Path(path).name.lower()
+    return 'secret' in name
+
+
+def is_reference_expression(value: str) -> bool:
+    """True when value is only ${...} / $$ pieces (no literal secret payload)."""
+    remainder = REFERENCE.sub('', value)
+    remainder = remainder.replace('$$', '')
+    return remainder.strip() == ''
 
 
 def duration(value, report, service, label):
@@ -196,6 +223,19 @@ def translate_volume(name, item, entry, ctx, report, expand):
     entry['volumes'].append({'type': 'volume', 'name': volume, 'dst': target, 'readonly': readonly})
 
 
+def _emit_command_list(name, label, value, report):
+    """Return a command/entrypoint list, or None when the Compose value is unusable."""
+    if value is None:
+        report.add(name, 'blocker', '%s is null' % label)
+        return None
+    if isinstance(value, str):
+        return shlex.split(value)
+    if isinstance(value, list):
+        return [text(item) for item in value]
+    report.add(name, 'blocker', '%s must be a string or list' % label)
+    return None
+
+
 def translate_service(name, spec, ctx, report):
     if not isinstance(spec, dict):
         report.add(name, 'blocker', 'service must be a mapping')
@@ -208,12 +248,24 @@ def translate_service(name, spec, ctx, report):
         return None
 
     def expand(value, label, strict=True):
+        raw = text(value)
+        refs = [match.group(1) for match in REFERENCE.finditer(raw)]
+        secret_refs = sorted({ref for ref in refs if ref in ctx['secret_names']})
+        if secret_refs:
+            # Never expand secret-backed names into emit/findings (would leak .env.secrets values).
+            report.add(
+                name,
+                'blocker',
+                '%s references secret-backed variable(s) %s; resolve with a non-secret digest map or public env file'
+                % (label, ', '.join(secret_refs)),
+            )
+            return raw
         try:
-            return envfile.interpolate(text(value), ctx['lookup'])
+            return envfile.interpolate(raw, ctx['lookup'])
         except ValueError as error:
             if strict:
                 report.add(name, 'blocker', '%s: %s' % (label, error))
-            return text(value)
+            return raw
 
     entry = {'name': name}
     image = spec.get('image')
@@ -230,6 +282,7 @@ def translate_service(name, spec, ctx, report):
             'blocker',
             'image contains an unevaluated ${} reference; resolve tags locally then pass --digests',
         )
+        entry['image'] = image
     elif image:
         pinned, blocker = apply_digest(image, ctx['digests'])
         if blocker:
@@ -255,13 +308,13 @@ def translate_service(name, spec, ctx, report):
         entry['pids_limit'] = int(spec['pids_limit'])
 
     if 'command' in spec:
-        command = spec['command']
-        entry['command'] = shlex.split(command) if isinstance(command, str) else [text(item) for item in command]
+        command = _emit_command_list(name, 'command', spec['command'], report)
+        if command is not None:
+            entry['command'] = command
     if 'entrypoint' in spec:
-        entrypoint = spec['entrypoint']
-        entry['entrypoint'] = (
-            shlex.split(entrypoint) if isinstance(entrypoint, str) else [text(item) for item in entrypoint]
-        )
+        entrypoint = _emit_command_list(name, 'entrypoint', spec['entrypoint'], report)
+        if entrypoint is not None:
+            entry['entrypoint'] = entrypoint
     if 'user' in spec:
         entry['user'] = text(spec['user'])
     if 'working_dir' in spec:
@@ -290,19 +343,29 @@ def translate_service(name, spec, ctx, report):
     for item in env_files:
         path = item['path'] if isinstance(item, dict) else item
         # Prefer project-relative paths so install/runtime stay under project_root.
-        rel = str(path)
-        entry['env_files'].append(rel)
+        entry['env_files'].append(str(path))
 
     environment = spec.get('environment', {})
     if isinstance(environment, list):
         environment = dict(item.split('=', 1) if '=' in item else (item, None) for item in environment)
-    # Values stay as unexpanded Compose text so no secret is written to the emitted config.
-    entry['env'] = {
-        key: ('${%s}' % key if value is None else text(value))
-        for key, value in (environment or {}).items()
-    }
-    for key, value in entry['env'].items():
-        for match in REFERENCE.finditer(value):
+    # Never copy literal Compose environment values (may be secrets). Keep ${NAME} refs only.
+    entry['env'] = {}
+    for key, value in (environment or {}).items():
+        if value is None:
+            entry['env'][key] = '${%s}' % key
+        else:
+            raw = text(value)
+            if is_reference_expression(raw):
+                entry['env'][key] = raw
+            else:
+                entry['env'][key] = '${%s}' % key
+                report.add(
+                    name,
+                    'note',
+                    'literal environment value for %s redacted to ${%s}; keep values in host env files'
+                    % (key, key),
+                )
+        for match in REFERENCE.finditer(entry['env'][key]):
             ctx['referenced'].setdefault(match.group(1), set()).add((name, match.group(2)))
 
     entry['volumes'] = []
@@ -321,13 +384,25 @@ def translate_service(name, spec, ctx, report):
     raw_ports = spec.get('ports', []) or []
     entry['ports'] = []
     for item in raw_ports:
-        port = expand(item if isinstance(item, str) else text(item.get('published', item)), 'port')
-        if isinstance(item, dict):
+        if isinstance(item, bool) or item is None:
+            report.add(name, 'blocker', 'unsupported port mapping %r' % (item,))
+            continue
+        if isinstance(item, (int, float)):
+            port = text(item)
+        elif isinstance(item, str):
+            port = expand(item, 'port')
+        elif isinstance(item, dict):
             target = item.get('target')
             published = item.get('published')
             host_ip = item.get('host_ip') or '127.0.0.1'
             if published is not None and target is not None:
                 port = '%s:%s:%s' % (host_ip, published, target)
+            else:
+                report.add(name, 'blocker', 'unsupported port mapping %r' % (item,))
+                continue
+        else:
+            report.add(name, 'blocker', 'unsupported port mapping %r' % (item,))
+            continue
         entry['ports'].append(text(port))
     for port in entry['ports']:
         if not profiles.LOOPBACK_PORT.fullmatch(port):
@@ -377,7 +452,8 @@ def env_parity(files, ctx, report, example_files):
     for path in files:
         defined |= envfile.names([path])
     for name, uses in sorted(ctx['referenced'].items()):
-        for service, operator in sorted(uses):
+        # operator may be None (${NAME}) or '-' / '?' — never compare None with str in sort.
+        for service, operator in sorted(uses, key=lambda pair: (pair[0], pair[1] or '')):
             if name not in defined and name not in os.environ and operator is None:
                 report.add(service, 'blocker', '${%s} has no default and is not defined in the env files' % name)
             if name not in defined and name not in os.environ and operator == '?':
@@ -394,6 +470,19 @@ def env_parity(files, ctx, report, example_files):
         for name in missing:
             report.add('env', 'blocker', '%s lists %s but the env files do not define it' % (Path(path).name, name))
     return summary
+
+
+def _collect_secret_material(secret_paths):
+    """Names + values from secret env files. Values are for redaction only — never for lookup."""
+    names = set()
+    values = set()
+    for path in secret_paths:
+        parsed = envfile.parse(Path(path).read_text(encoding='utf-8'))
+        names.update(parsed)
+        for _key, (raw, _literal) in parsed.items():
+            if raw:
+                values.add(raw)
+    return names, values
 
 
 def run_parity(
@@ -424,9 +513,14 @@ def run_parity(
     for item in env_files or []:
         path = Path(item)
         env_paths.append(path if path.is_absolute() else (project_dir / path))
-    # Interpolation lookup may read values for tag expansion; findings/emit never echo them.
+
+    public_paths = [path for path in env_paths if not is_secret_env_path(path)]
+    secret_paths = [path for path in env_paths if is_secret_env_path(path)]
+    secret_names, secret_values = _collect_secret_material(secret_paths)
+
+    # Interpolation uses public env files only. Secret files are names-only (+ redaction set).
     process_env = {} if process_env is None else process_env
-    values = envfile.load([str(p) for p in env_paths], process_env=process_env) if env_paths else {}
+    values = envfile.load([str(p) for p in public_paths], process_env=process_env) if public_paths else {}
     lookup = lambda name: process_env.get(name) if name in process_env else values.get(name)
     digest_map = digests or {}
     if isinstance(digest_map, (str, Path)):
@@ -434,7 +528,7 @@ def run_parity(
         if not isinstance(digest_map, dict):
             raise ComposeImportError('digests file must be a JSON object')
 
-    report = Report()
+    report = Report(secret_values)
     ctx = {
         'project': project,
         'project_dir': project_dir,
@@ -446,6 +540,8 @@ def run_parity(
         'referenced': {},
         'agent_services': set(agent_services or ()),
         'renamed': [],
+        'secret_names': secret_names,
+        'secret_values': secret_values,
     }
     services = []
     for name, spec in (compose.get('services') or {}).items():
@@ -479,6 +575,9 @@ def run_parity(
         'allow_egress': any(item.get('network') == 'egress' for item in services),
         'services': services,
     }
+    # Belt-and-suspenders: scrub any residual secret substrings from emit JSON.
+    config = json.loads(scrub_secrets(json.dumps(config), secret_values))
+    services = config['services']
     return {
         'project': project,
         'services_translated': [item['name'] for item in services],
