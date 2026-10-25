@@ -9,6 +9,7 @@ from runsub_client.bind_rewrite import (
     load_bind_map,
     normalize_bind_map,
     rewrite_bind_source,
+    lookup_bind_remap,
 )
 
 
@@ -115,6 +116,31 @@ class BindRewriteTests(unittest.TestCase):
             with self.assertRaises(BindRewriteError) as ctx:
                 normalize_bind_map({str(outside): missing}, root)
             self.assertIn('home directory', str(ctx.exception).lower())
+
+    def test_normalize_keeps_docker_sock_logical_path_through_symlink(self):
+        """P1: map value state/docker.sock→engine.sock must stay logical (pre-resolve)."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve() / 'proj'
+            root.mkdir()
+            state = root / 'state'
+            state.mkdir()
+            engine = state / 'engine.sock'
+            engine.write_text('', encoding='utf-8')
+            dock = state / 'docker.sock'
+            dock.symlink_to(engine)
+            outside = Path(tmp).resolve() / 'host' / 'x.sock'
+            outside.parent.mkdir(parents=True)
+            outside.write_text('', encoding='utf-8')
+            normalized = normalize_bind_map({str(outside): 'state/docker.sock'}, root)
+            values = set(normalized.values())
+            self.assertIn(str(dock), values)
+            self.assertNotIn(str(engine), values)
+            remapped = lookup_bind_remap(str(outside), root, normalized)
+            self.assertEqual(remapped, str(dock))
+            src, reason = rewrite_bind_source(str(outside), root, normalized)
+            self.assertIsNone(reason)
+            self.assertEqual(src, str(dock))
+            self.assertTrue(src.endswith('docker.sock'))
 
 
 if __name__ == '__main__':

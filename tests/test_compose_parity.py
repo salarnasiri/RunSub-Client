@@ -2246,6 +2246,101 @@ services:
             self.assertEqual(result['config']['services'], [])
             self.assertNotIn('docker.sock', json.dumps(result['config']))
 
+    def test_bind_map_docker_sock_symlink_to_engine_still_omits(self):
+        """P1: map target state/docker.sock→engine.sock must omit (pre-resolve hop)."""
+        digest = 'f' * 64
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / 'proj'
+            root.mkdir()
+            state = root / 'state'
+            state.mkdir()
+            engine = state / 'engine.sock'
+            engine.write_text('', encoding='utf-8')
+            dock = state / 'docker.sock'
+            dock.symlink_to(engine)
+            outside = Path(tmp) / 'host' / 'x.sock'
+            outside.parent.mkdir(parents=True)
+            outside.write_text('', encoding='utf-8')
+            (root / 'binds.json').write_text(
+                json.dumps({str(outside.resolve()): 'state/docker.sock'}),
+                encoding='utf-8',
+            )
+            (root / 'compose.yml').write_text(
+                """
+services:
+  eng:
+    image: x:1@sha256:%s
+    volumes: ["%s:/engine.sock"]
+""" % (digest, outside),
+                encoding='utf-8',
+            )
+            result = load_parity(root / 'compose.yml', bind_map_path=root / 'binds.json')
+            self.assertEqual(result['config']['services'], [])
+            self.assertGreaterEqual(result['blockers'], 1)
+            self.assertTrue(any('socket' in item['message'].lower() for item in result['findings']))
+            self.assertNotIn('engine.sock', json.dumps(result['config']))
+            self.assertNotIn('docker.sock', json.dumps(result['config']))
+
+            from runsub_client.compose_bootstrap import init_from_compose
+
+            drafted = init_from_compose(
+                root / 'compose.yml',
+                full=True,
+                bind_map_path=root / 'binds.json',
+            )
+            self.assertEqual(drafted['services_json']['services'], [])
+            self.assertGreaterEqual(drafted['blockers'], 1)
+            self.assertNotIn('docker.sock', json.dumps(drafted['services_json']))
+            self.assertNotIn('engine.sock', json.dumps(drafted['services_json']))
+
+    def test_bind_map_multihop_alias_through_docker_sock_omits(self):
+        """P1: alias.sock→docker.sock→engine.sock map target must omit on both CLI routes."""
+        digest = '1' * 64
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / 'proj'
+            root.mkdir()
+            state = root / 'state'
+            state.mkdir()
+            engine = state / 'engine.sock'
+            engine.write_text('', encoding='utf-8')
+            dock = state / 'docker.sock'
+            dock.symlink_to(engine)
+            alias = state / 'alias.sock'
+            alias.symlink_to(dock)
+            outside = Path(tmp) / 'host' / 'y.sock'
+            outside.parent.mkdir(parents=True)
+            outside.write_text('', encoding='utf-8')
+            (root / 'binds.json').write_text(
+                json.dumps({str(outside.resolve()): 'state/alias.sock'}),
+                encoding='utf-8',
+            )
+            (root / 'compose.yml').write_text(
+                """
+services:
+  eng:
+    image: x:1@sha256:%s
+    volumes: ["%s:/engine.sock"]
+""" % (digest, outside),
+                encoding='utf-8',
+            )
+            result = load_parity(root / 'compose.yml', bind_map_path=root / 'binds.json')
+            self.assertEqual(result['config']['services'], [])
+            self.assertGreaterEqual(result['blockers'], 1)
+            self.assertTrue(any('socket' in item['message'].lower() for item in result['findings']))
+
+            from runsub_client.compose_bootstrap import init_from_compose
+
+            drafted = init_from_compose(
+                root / 'compose.yml',
+                full=True,
+                bind_map_path=root / 'binds.json',
+            )
+            self.assertEqual(drafted['services_json']['services'], [])
+            self.assertGreaterEqual(drafted['blockers'], 1)
+            self.assertTrue(
+                any('socket' in item['message'].lower() for item in drafted['gap']['findings']),
+            )
+
     def test_unknown_tilde_user_bind_map_is_compose_import_error(self):
         """P2: ~missing_user in --bind-map → ComposeImportError, not RuntimeError traceback."""
         digest = 'e' * 64

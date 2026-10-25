@@ -66,7 +66,11 @@ def load_bind_map(path) -> dict:
 
 
 def normalize_bind_map(bind_map, project_dir) -> dict:
-    """Return {resolved_host_abs: remapped_abs_under_project} for lookup.
+    """Return {resolved_host_abs: logical_abs_under_project} for lookup.
+
+    Map values are **pre-resolve** (normpath) paths under the project root so
+    symlink hops such as ``state/docker.sock → engine.sock`` remain visible for
+    socket classification. Escape checks still follow symlinks via ``_under``.
 
     Raises BindRewriteError when a remap target escapes the project root.
     """
@@ -77,14 +81,15 @@ def normalize_bind_map(bind_map, project_dir) -> dict:
         target = _expanduser(value)
         if not target.is_absolute():
             target = project_root / target
-        target = _resolve(_norm(target))
-        if not _under(target, project_root):
+        # Keep logical path identity; do not follow symlinks here.
+        logical = Path(os.path.normpath(str(target)))
+        if not _under(logical, project_root):
             raise BindRewriteError(
                 'bind map target %r escapes project root %s' % (value, project_root),
             )
-        normalized[str(host)] = str(target)
+        normalized[str(host)] = str(logical)
         # Also index the operator's literal key (pre-resolve) for exact Compose strings.
-        normalized[str(_norm(key))] = str(target)
+        normalized[str(_norm(key))] = str(logical)
     return normalized
 
 
@@ -163,7 +168,9 @@ def rewrite_bind_source(source, project_dir, bind_map=None):
     except BindRewriteError:
         return None, 'expand_error'
     if remapped is not None:
-        remapped_path = _resolve(Path(remapped))
+        # Keep the logical (pre-resolve) remap path so intermediate docker.sock
+        # symlink hops stay classifiable; only use resolve for escape checks.
+        remapped_path = Path(os.path.normpath(str(remapped)))
         if not _under(remapped_path, project_root):
             return None, 'map_escape'
         return str(remapped_path), None
