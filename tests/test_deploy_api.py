@@ -241,6 +241,28 @@ class DeployApiServerTests(unittest.TestCase):
         self.assertFalse(payload['ok'])
         self.assertIn('deploy_already_running', payload.get('detail', ''))
 
+    def test_success_after_failure_clears_sticky_last_error(self):
+        """P2: GET after a later successful deploy must be idle/ok, not stale failed."""
+        self.supervisor.deploy_project = Mock(
+            side_effect=[
+                DeployBusy('contended'),
+                {'ok': True, 'status': 'idle', 'outcomes': [], 'detail': ''},
+            ]
+        )
+        self.assertEqual(self.api.try_accept_deploy({}), 'accepted')
+        self._wait_accept_free()
+        self.assertEqual(self.api.status_payload()['status'], 'failed')
+        self.assertFalse(self.api.status_payload()['ok'])
+
+        # Simulate SQLite idle after the successful second deploy (mock does not write DB).
+        self.supervisor._set_deploy_status('idle', '')
+        self.assertEqual(self.api.try_accept_deploy({}), 'accepted')
+        self._wait_accept_free()
+        payload = self.api.status_payload()
+        self.assertEqual(payload['status'], 'idle')
+        self.assertTrue(payload['ok'])
+        self.assertEqual(self.api._last_error, '')
+
     def test_empty_names_is_400_not_202(self):
         self.supervisor.deploy_project = Mock()
         self._start()

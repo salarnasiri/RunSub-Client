@@ -172,7 +172,12 @@ class DeployApiServer:
         def run():
             try:
                 try:
-                    self.supervisor.deploy_project(**options, lock_handle=lock_handle)
+                    result = self.supervisor.deploy_project(**options, lock_handle=lock_handle)
+                    # Clear sticky in-memory error so GET after success matches SQLite idle.
+                    if result and result.get('status') == 'idle' and result.get('ok', True):
+                        self._last_error = ''
+                    elif result and result.get('status') == 'failed':
+                        self._record_worker_failure(result.get('detail') or 'deploy_failed')
                 except DeployBusy:
                     # Should not happen with a held lock; never leave idle/ok.
                     self._record_worker_failure('deploy_already_running')
@@ -196,14 +201,16 @@ class DeployApiServer:
         payload = dict(self.supervisor.deploy_status())
         status = payload.get('status')
         detail = payload.get('detail') or ''
-        if self._last_error and status != 'busy':
-            # Surface worker failures even if a race left SQLite idle.
-            if status != 'failed':
-                status = 'failed'
+        if status == 'idle' and self._last_error:
+            # SQLite idle means the last finished deploy succeeded or was cleared.
+            self._last_error = ''
+        if self._last_error and status == 'failed':
             if not detail:
-                detail = self._last_error
-            payload['status'] = status
-            payload['detail'] = detail
+                payload['detail'] = self._last_error
+        elif self._last_error and status not in ('busy', 'idle'):
+            payload['status'] = 'failed'
+            payload['detail'] = detail or self._last_error
+            status = 'failed'
         if status == 'busy':
             payload['ok'] = True  # in-flight accept is healthy
         elif status == 'idle' and not self._last_error:

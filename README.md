@@ -249,25 +249,57 @@ The API binds **process** `127.0.0.1` only. Host or edge callers on the instance
 must share that loopback namespace with the serve process. Do **not** publish
 `-p 127.0.0.1:9473:9473` into a bridge-network container: Docker forwards to the
 container eth0 address, not container loopback, so host `curl` never reaches the
-listener. Prefer a host process, or Linux Compose `network_mode: host` so
-container `127.0.0.1` is the host loopback.
+listener. Do **not** use `docker compose run --network …` — Compose v2 rejects
+that flag. On Linux, set `network_mode: host` on a compose **service definition**
+(merge file) so process `127.0.0.1` is the host loopback.
 
 ```sh
 export RUNSUB_DEPLOY_API_SECRET='replace-with-a-long-random-secret'
 # optional: RUNSUB_DEPLOY_API_PORT=9473
+install=/srv/runsub/your-project
 
-# Host process (reachable at host 127.0.0.1:9473):
-python3 -m runsub_client.daemon --config /srv/runsub/your-project/client.json deploy serve
+# Controller image already used by the install `services` service:
+img=$(docker compose -f "$install/compose.json" config --format json \
+  | python3 -c 'import json,sys; print(json.load(sys.stdin)["services"]["services"]["image"])')
 
-# Or Compose with host networking (Linux) — still binds 127.0.0.1 only:
-docker compose -f /srv/runsub/your-project/compose.json run --rm --network host \
-  -e RUNSUB_DEPLOY_API_SECRET services deploy serve
+# Merge file Compose accepts (network_mode on the service — not `run --network`).
+# Engine published to host loopback only so host-network deploy-api can use DOCKER_HOST.
+cat > "$install/compose.deploy-api.json" <<EOF
+{
+  "services": {
+    "engine": {
+      "ports": ["127.0.0.1:2375:2375"]
+    },
+    "deploy-api": {
+      "image": "$img",
+      "network_mode": "host",
+      "command": ["deploy", "serve"],
+      "environment": {
+        "RUNSUB_DEPLOY_API_SECRET": "\${RUNSUB_DEPLOY_API_SECRET}",
+        "DOCKER_HOST": "tcp://127.0.0.1:2375"
+      },
+      "volumes": [
+        "./client.json:/config/client.json:ro",
+        "./services.json:/config/services.json:ro",
+        "state:/state"
+      ]
+    }
+  }
+}
+EOF
+# Also append the same host→/project bind the `services` service uses (from compose.json).
+
+docker compose -f "$install/compose.json" -f "$install/compose.deploy-api.json" up -d engine deploy-api
 
 curl -sS -X POST http://127.0.0.1:9473/v1/deploy \
   -H "x-deploy-secret: $RUNSUB_DEPLOY_API_SECRET" \
   -H 'Content-Type: application/json' \
   -d '{"pull":true}'
 ```
+
+Host-OS alternative (no Compose): when config and state paths already match the
+daemon, run `python3 -m runsub_client.daemon --config /path/to/client.json deploy serve`
+so the listener is on host `127.0.0.1` directly.
 
 ### Observing an existing Compose stack (wrap)
 
