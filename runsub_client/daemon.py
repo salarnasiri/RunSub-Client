@@ -247,6 +247,10 @@ def main(argv=None):
                     services = [dict(row) for row in db.execute('SELECT name,status,health FROM service_status ORDER BY name LIMIT 100')]
                 if services:
                     control.post('services', {'services': services})
+                from .schedule_report import schedule_report
+                schedules = schedule_report(state)
+                if schedules['schedules']:
+                    control.post('schedules', schedules)
             except Exception:
                 pass  # Network failure cannot stop the independent worker.
             try:
