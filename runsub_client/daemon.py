@@ -376,6 +376,8 @@ def main(argv=None):
                     time.sleep(1)
         token_file = Path(config['token_file'])
         control = Control(config['control_url'], token_file.read_text().strip())
+        from .sync_telemetry import SYNC_INTERVAL_SECONDS, SyncTelemetry
+        telemetry = SyncTelemetry()
         while True:
             try:
                 state.apply_plan(control.post('plan', {}))
@@ -383,24 +385,24 @@ def main(argv=None):
                 with state.db() as db:
                     services = [dict(row) for row in db.execute('SELECT name,status,health FROM service_status ORDER BY name LIMIT 100')]
                 if services:
-                    control.post('services', {'services': services})
+                    telemetry.post(control, 'services', {'services': services})
                 from .schedule_report import schedule_report
                 schedules = schedule_report(state)
                 if schedules['schedules']:
-                    control.post('schedules', schedules)
+                    telemetry.post(control, 'schedules', schedules)
                 from .deploy_report import deploy_report
                 deploy = deploy_report(state)
                 if deploy:
-                    control.post('deploy', deploy)
+                    telemetry.post(control, 'deploy', deploy)
             except Exception:
                 pass  # Network failure cannot stop the independent worker.
             try:
                 # The worker owns yaml reconcile (sync has no /project mount); sync only reports.
                 from .manifest_apply import report_payload
-                control.post('manifest', report_payload(state))
+                telemetry.post(control, 'manifest', report_payload(state))
             except Exception:
                 pass
-            time.sleep(15)
+            time.sleep(SYNC_INTERVAL_SECONDS)
 
 
 if __name__ == '__main__':
