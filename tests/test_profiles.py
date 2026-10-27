@@ -91,6 +91,17 @@ class ProfileValidationTests(unittest.TestCase):
             P, str(self.root))
         self.assertTrue(any('runsub-' + P + '-cache' in item for item in named['volumes']))
 
+    def test_owned_defaults_false_and_reserves_app_runtime(self):
+        ok = profiles.validate_service(service(), P, str(self.root))
+        self.assertFalse(ok['owned'])
+        owned = profiles.validate_service(service(owned=True), P, str(self.root))
+        self.assertTrue(owned['owned'])
+        with self.assertRaisesRegex(ValueError, 'owned flag'):
+            profiles.validate_service(service(owned='yes'), P, str(self.root))
+        for name in profiles.RESERVED_APP_RUNTIME_NAMES:
+            with self.assertRaisesRegex(ValueError, 'App runtime service'):
+                profiles.validate_service(service(name=name, owned=True), P, str(self.root))
+
 
 if __name__ == '__main__':
     unittest.main()

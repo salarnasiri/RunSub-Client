@@ -11,7 +11,14 @@ IMAGE = 'registry.example/worker@sha256:' + 'a' * 64
 
 
 def service(**patch):
-    return {'name': 'worker', 'profile': 'agent', 'image': IMAGE, 'network': 'internal', **patch}
+    return {
+        'name': 'worker',
+        'profile': 'agent',
+        'image': IMAGE,
+        'network': 'internal',
+        'owned': True,
+        **patch,
+    }
 
 
 class SupervisorTests(unittest.TestCase):

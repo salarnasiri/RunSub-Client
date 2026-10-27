@@ -24,7 +24,7 @@ RESTART = {'no', 'unless-stopped', 'on-failure'}
 PROFILES = {'agent', 'deploy', 'service'}
 SOCKETS = {'/var/run/docker.sock', '/run/docker.sock'}
 SERVICE_KEYS = {'name', 'profile', 'image', 'command', 'env', 'env_files', 'volumes', 'network', 'cpus', 'memory',
-                'pids_limit', 'restart', 'ports', 'user', 'workdir', 'cap_add', 'docker_socket', 'read_only', 'healthcheck', 'stop_timeout', 'entrypoint', 'depends_on', 'enabled'}
+                'pids_limit', 'restart', 'ports', 'user', 'workdir', 'cap_add', 'docker_socket', 'read_only', 'healthcheck', 'stop_timeout', 'entrypoint', 'depends_on', 'enabled', 'owned'}
 DURATION = re.compile(r'^[1-9][0-9]{0,3}[sm]$')
 HEALTH_KEYS = {'command', 'interval', 'timeout', 'retries', 'start_period'}
 STATE_PATHS = {'/', '/etc', '/proc', '/sys', '/dev', '/boot', '/root'}
@@ -32,6 +32,9 @@ STATE_PATHS = {'/', '/etc', '/proc', '/sys', '/dev', '/boot', '/root'}
 WRAP_KEYS = {'compose_project', 'name_prefix', 'docker_host', 'mutate'}
 COMPOSE_PROJECT = re.compile(r'^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,62}$')
 DOCKER_HOST_URI = re.compile(r'^(unix|tcp|fd|npipe|ssh)://.+$')
+# Product / app-runtime ids: never owned side agents. Labels and YAML cannot override.
+# Positive local ``owned: true`` is still required for every other mutate target.
+RESERVED_APP_RUNTIME_NAMES = frozenset({'web', 'db', 'nginx'})
 
 
 def _path(value, label):
@@ -145,9 +148,15 @@ def validate_service(service, project_id, project_root):
     dependencies=service.get('depends_on',[])
     if not isinstance(dependencies,list) or any(not isinstance(name,str) or not SERVICE_NAME.fullmatch(name) for name in dependencies):raise ValueError('Invalid dependencies')
     if type(service.get('enabled',True)) is not bool:raise ValueError('Invalid enabled flag')
+    owned = service.get('owned', False)
+    if type(owned) is not bool:
+        raise ValueError('Invalid owned flag')
+    if owned and service['name'] in RESERVED_APP_RUNTIME_NAMES:
+        raise ValueError('App runtime service cannot be an owned side agent')
     return {**service, 'command': command, 'cpus': cpus, 'memory': memory, 'pids_limit': pids, 'restart': restart,
             'cap_add': capabilities, 'env': env, 'env_files': files, 'ports': ports, 'volumes': volumes,
-            'entrypoint': entrypoint, 'docker_socket': wants_socket, 'read_only': read_only, 'healthcheck': health, 'stop_timeout': stop_timeout, 'user': user, 'workdir': workdir}
+            'entrypoint': entrypoint, 'docker_socket': wants_socket, 'read_only': read_only, 'healthcheck': health,
+            'stop_timeout': stop_timeout, 'user': user, 'workdir': workdir, 'owned': owned}
 
 
 def service_container_name(service,project_id):

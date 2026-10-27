@@ -206,9 +206,12 @@ SQLite. Updates gracefully stop a service and restore its last healthy image def
 when startup fails. Rotation of locally referenced secret files is not rolled back.
 No project workload may mount a Docker socket, including deploy-profile services.
 
-Project-scoped deploy pulls digest-pinned images, recreates **this** project's
-labelled services in `depends_on` order, health-gates each step, and rolls
-already-switched services back to `service_good` on failure. Status is
+Project-scoped deploy pulls digest-pinned images and recreates **owned side
+agents only** (`owned: true` in `services.json`). Reserved app runtime names
+`web`, `db`, and `nginx` are always refused — labels and request `names` cannot
+grant ownership. Deploy walks enabled owned services in `depends_on` order,
+health-gates each step, and rolls already-switched services back to
+`service_good` on failure. Status is
 `idle` / `busy` / `failed` with an exclusive lock (concurrent callers get busy;
 a crash clears a stale busy). Agents never see the engine socket and cannot
 cross projects.
@@ -220,10 +223,10 @@ docker compose -f /srv/runsub/your-project/compose.json run --rm services servic
 docker compose -f /srv/runsub/your-project/compose.json run --rm services service stop web
 docker compose -f /srv/runsub/your-project/compose.json run --rm services service start web
 docker compose -f /srv/runsub/your-project/compose.json run --rm services service logs web
-docker compose -f /srv/runsub/your-project/compose.json run --rm services service deploy web
+docker compose -f /srv/runsub/your-project/compose.json run --rm services service deploy crawler
 docker compose -f /srv/runsub/your-project/compose.json run --rm services deploy status
 docker compose -f /srv/runsub/your-project/compose.json run --rm services deploy run --pull
-docker compose -f /srv/runsub/your-project/compose.json run --rm services deploy run --skip api --names db,web
+docker compose -f /srv/runsub/your-project/compose.json run --rm services deploy run --skip helper --names crawler,worker
 ```
 
 ### Loopback deploy API
