@@ -13,7 +13,7 @@ Q='22222222-2222-4222-8222-222222222222'
 IMAGE='registry.example/worker@sha256:'+'a'*64
 
 def service(**patch):
-    return {'name':'worker','profile':'agent','image':IMAGE,'network':'internal',**patch}
+    return {'name':'worker','profile':'agent','image':IMAGE,'network':'internal','owned':True,**patch}
 
 class ServicesTests(unittest.TestCase):
     def setUp(self):
@@ -83,11 +83,17 @@ class ServicesTests(unittest.TestCase):
         self.assertFalse(any('--force' in argv for argv in calls))
 
     def test_dependencies_are_started_before_dependants(self):
-        services=[service(name='web',depends_on=['db']),service(name='db',profile='service')]
+        services=[
+            service(name='frontend',depends_on=['data']),
+            service(name='data',profile='service'),
+        ]
         s=Supervisor({'project_id':P,'services':services},self.state,run=Mock(),process_env={})
         s.network_and_volumes=Mock();s.observe=Mock(return_value={});s.health_ready=Mock(return_value=True)
         s.command=Mock(return_value=([],{},'fingerprint'));s.start=Mock(return_value=True)
         s.reconcile()
-        self.assertEqual([call.args[0]['name'] for call in s.start.call_args_list],['db','web'])
+        self.assertEqual(
+            [call.args[0]['name'] for call in s.start.call_args_list],
+            ['data','frontend'],
+        )
 
 if __name__=='__main__':unittest.main()

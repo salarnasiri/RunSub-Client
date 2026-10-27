@@ -236,7 +236,12 @@ class WrapObserveTests(unittest.TestCase):
             'PATH': '/usr/bin',
             'HOME': self.root.as_posix(),
         }
-        svc = service(enabled=True, env={'DOCKER_HOST': '${RUNSUB_OBSERVE_DOCKER_HOST}', 'APP': '1'})
+        svc = service(
+            name='worker',
+            owned=True,
+            enabled=True,
+            env={'DOCKER_HOST': '${RUNSUB_OBSERVE_DOCKER_HOST}', 'APP': '1'},
+        )
         s = self._supervisor(
             {'compose_project': 'demo', 'mutate': True},
             run,
@@ -253,7 +258,7 @@ class WrapObserveTests(unittest.TestCase):
         s.health_ready = lambda *a, **k: True
         self.assertTrue(s.start(svc))
         s.network_and_volumes()
-        self.assertTrue(s.stop('web'))
+        self.assertTrue(s.stop('worker'))
         s.observe()
 
         mutate_hosts = []
@@ -310,7 +315,7 @@ class WrapObserveTests(unittest.TestCase):
         s.health_ready = lambda *a, **k: True
         self.assertTrue(s.start(svc))
         s.network_and_volumes()
-        self.assertTrue(s.stop('web'))
+        self.assertTrue(s.stop(svc['name']))
 
         for argv, env in recorded:
             if len(argv) < 2 or argv[1] not in {'run', 'network', 'volume', 'image', 'stop', 'rm', 'start', 'restart'}:
@@ -330,7 +335,12 @@ class WrapObserveTests(unittest.TestCase):
             'PATH': '/usr/bin',
             'HOME': self.root.as_posix(),
         }
-        svc = service(enabled=True, env={'HTTP_PROXY': proxy, 'https_proxy': proxy, 'APP': '1'})
+        svc = service(
+            name='worker',
+            owned=True,
+            enabled=True,
+            env={'HTTP_PROXY': proxy, 'https_proxy': proxy, 'APP': '1'},
+        )
         self._assert_no_proxy_on_mutate(svc=svc, process_env=process_env, proxy_key='HTTP_PROXY', proxy_value=proxy)
 
     def test_workload_http_proxy_env_file_cannot_redirect_mutate_cli(self):
@@ -347,7 +357,7 @@ class WrapObserveTests(unittest.TestCase):
             'PATH': '/usr/bin',
             'HOME': self.root.as_posix(),
         }
-        svc = service(enabled=True, env_files=[str(env_path)])
+        svc = service(name='worker', owned=True, enabled=True, env_files=[str(env_path)])
         self._assert_no_proxy_on_mutate(svc=svc, process_env=process_env, proxy_key='HTTP_PROXY', proxy_value=proxy)
 
 

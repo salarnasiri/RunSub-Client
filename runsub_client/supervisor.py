@@ -8,6 +8,11 @@ Phase 3: project-scoped deploy recreates labelled siblings in depends_on order w
 digest pull, health-gated rollback, and a local idle/busy/failed status. Loopback HTTP
 wrapping this primitive lives in deploy_api (127.0.0.1 + shared secret); workloads never
 receive the socket, secret, or listen route.
+
+Side-admin boundary: mutate paths (deploy_project, deploy serve, start/stop/restart,
+reconcile, rollback) only touch services with local ``owned: true``. Reserved app
+runtime names (web/db/nginx) are always refused; labels and request ``names`` cannot
+grant ownership.
 """
 import fcntl
 import hashlib
@@ -287,10 +292,22 @@ class Supervisor:
         if not pull:return False
         return self._mutate(['docker','pull',image]).returncode==0
 
+    def owned_side_agents(self):
+        """Local positive allowlist: services.json ``owned: true`` (never web/db/nginx)."""
+        return {service['name'] for service in self.services if service.get('owned')}
+
+    def require_owned_side_agent(self,name):
+        """Raise before any Docker mutate when the target is not a local side agent."""
+        if name in profiles.RESERVED_APP_RUNTIME_NAMES:
+            raise ValueError('Refusing to mutate app runtime service')
+        if name not in self.owned_side_agents():
+            raise ValueError('Service is not an owned side agent')
+
     def start(self,service):
         if self.wrap and not self.wrap.get('mutate',False):
             raise ValueError('Wrap observe mode refuses to create containers')
         spec=profiles.validate_service(service,self.project_id,self.root)
+        self.require_owned_side_agent(spec['name'])
         if not self.image_ready(spec['image']):return False
         args,environment,_=self.command(service)
         if self._run_create(args,environment).returncode:return False
@@ -300,8 +317,12 @@ class Supervisor:
         """Return container name only when live labels match this project+service.
 
         Name prefix alone is not ownership: refuse stop/rm when runsub.project /
-        runsub.service labels are missing or foreign.
+        runsub.service labels are missing or foreign. Local ``owned: true`` is a
+        separate gate (require_owned_side_agent / validate_deploy_args) on public
+        mutate paths; reserved app runtime names are never stopped here either.
         """
+        if name in profiles.RESERVED_APP_RUNTIME_NAMES:
+            raise ValueError('Refusing to mutate app runtime service')
         target=self.container(name)
         if not target.startswith('runsub-'+self.project_id+'-'):
             raise ValueError('Refusing to mutate non-project container')
@@ -340,20 +361,25 @@ class Supervisor:
 
     def stop(self,name):
         if name not in {service['name'] for service in self.services}:raise ValueError('Unknown service')
-        self.set_enabled(name,False)
         if self.wrap and not self.wrap.get('mutate',False):
             # Persist disable locally; never stop a foreign wrap container.
+            self.set_enabled(name,False)
             return True
+        self.require_owned_side_agent(name)
+        self.set_enabled(name,False)
         return self._stop_owned(name,missing_ok=True)
 
     def resume(self,name):
+        if name not in {service['name'] for service in self.services}:raise ValueError('Unknown service')
+        self.require_owned_side_agent(name)
         self.set_enabled(name,True)
 
     def deploy(self,service):
-        """Update only this declared project service; restore the last healthy image on failure."""
+        """Update only this owned side agent; restore the last healthy image on failure."""
         if self.wrap and not self.wrap.get('mutate',False):
             raise ValueError('Wrap observe mode refuses to deploy containers')
         name=service['name']
+        self.require_owned_side_agent(name)
         with self.state.db() as db:row=db.execute('SELECT definition FROM service_good WHERE name=?',(name,)).fetchone()
         if not self.image_ready(service['image']):return False
         if not self._stop_rm_owned(name,missing_ok=True):
@@ -450,10 +476,11 @@ class Supervisor:
             outcomes.append(('rollback',prior,restored))
 
     def _restore_service_good(self,definition):
-        """Recreate a project service from a prior good definition (labelled siblings only)."""
+        """Recreate an owned side agent from a prior good definition (labelled siblings only)."""
         if not definition:
             return False
         name=definition['name']
+        self.require_owned_side_agent(name)
         if not self._stop_rm_owned(name,missing_ok=True):
             return False
         if not self.start(definition):
@@ -462,10 +489,16 @@ class Supervisor:
         return True
 
     def validate_deploy_args(self,names=None,skip=None):
-        """Refuse wrap observe and bad allowlists before any deploy lock/status change."""
+        """Refuse wrap observe, app runtime ids, and non-owned targets before lock/status change.
+
+        Positive local authorization: only services.json entries with ``owned: true``
+        may be selected. Reserved app runtime names (web/db/nginx) are always refused.
+        Omitted names resolve to the owned side-agent set (fail closed when empty).
+        """
         if self.wrap and not self.wrap.get('mutate',False):
             raise ValueError('Wrap observe mode refuses to deploy containers')
         known={service['name'] for service in self.services}
+        owned=self.owned_side_agents()
         skip_set=set(skip or ())
         if skip_set-known:
             raise ValueError('Unknown service in skip list')
@@ -475,20 +508,29 @@ class Supervisor:
                 raise ValueError('Empty service allowlist')
             if name_set-known:
                 raise ValueError('Unknown service')
+            reserved=name_set&profiles.RESERVED_APP_RUNTIME_NAMES
+            if reserved:
+                raise ValueError('Refusing to mutate app runtime service')
+            if name_set-owned:
+                raise ValueError('Service is not an owned side agent')
         else:
+            if not owned:
+                raise ValueError('No owned side agents configured')
             name_set=None
         return name_set,skip_set
 
     def deploy_project(self,names=None,skip=None,*,pull=None,lock_handle=None):
-        """Pull digest-pinned images and recreate this project's labelled services.
+        """Pull digests and recreate owned side agents only (never web/db/nginx).
 
-        Walks enabled services in depends_on order (optional allowlist / skip list),
+        Walks enabled owned services in depends_on order (optional allowlist / skip),
         health-gates each recreate, and on mid-batch failure rolls already-switched
         services back to their pre-deploy service_good snapshots. Status is
         idle/busy/failed with an exclusive file lock (crash clears stale busy).
         Pass lock_handle when the caller already holds the deploy lock (HTTP 202 path).
+        Does not expand depends_on into non-owned app services.
         """
         name_set,skip_set=self.validate_deploy_args(names=names,skip=skip)
+        owned=self.owned_side_agents()
         with self._exclusive_deploy_lock(handle=lock_handle):
             current=self.deploy_status()
             if current['status']=='busy':
@@ -504,6 +546,8 @@ class Supervisor:
                 targets=[]
                 for service in self._ordered_services():
                     name=service['name']
+                    if name not in owned:
+                        continue
                     if name in skip_set:
                         continue
                     if name_set is not None and name not in name_set:
@@ -579,15 +623,20 @@ class Supervisor:
         self.network_and_volumes()
         observed=self.observe()
         ordered=self._ordered_services()
+        owned=self.owned_side_agents()
         outcomes=[]
         for service in ordered:
             name=service['name'];current=observed.get(name)
+            if name not in owned:
+                # Observed app stubs / non-owned ids: never create/stop/restart.
+                continue
             if not self.enabled(name):
                 # Never stop wrap-sourced containers; only project-owned runsub-* names.
                 if current and current['status']=='running' and current.get('source')!='wrap':
                     outcomes.append(('stop',name,self._stop_owned(name,missing_ok=True)))
                 continue
             if self.retry_at.get(name,0)>self.clock():continue
+            # depends_on may name external app services: health/reachability only, never expand mutate.
             if any(not self.enabled(dep) or not self.health_ready(dep,self.config.get('health_timeout',60)) for dep in service.get('depends_on',[])):continue
             _,_,fingerprint=self.command(service)
             action=None
@@ -612,12 +661,17 @@ class Supervisor:
             else:
                 self.failures[name]=self.failures.get(name,0)+1
                 self.retry_at[name]=self.clock()+min(300,2**min(self.failures[name],8))
-        # Removed declarations are stopped gracefully. Data volumes are never deleted.
+        # Former side agents removed from services.json: stop labelled siblings only.
+        # Never touch wrap-sourced or reserved app runtime names. Data volumes stay.
         declared={service['name'] for service in self.services}
         for name in set(observed)-declared:
             if observed[name].get('source')=='wrap':continue
+            if name in profiles.RESERVED_APP_RUNTIME_NAMES:continue
             if observed[name]['status']=='running':
-                outcomes.append(('stop',name,self._stop_owned(name,missing_ok=True)))
+                try:
+                    outcomes.append(('stop',name,self._stop_owned(name,missing_ok=True)))
+                except ValueError:
+                    outcomes.append(('stop',name,False))
         self._persist_status()
         return outcomes
 

@@ -26,12 +26,13 @@ IMAGE = 'registry.example/web@sha256:' + 'a' * 64
 SECRET = 'test-deploy-secret-not-weak-value'
 
 
-def service(name='web', **patch):
+def service(name='worker', **patch):
     base = {
         'name': name,
         'profile': 'service',
         'image': IMAGE,
         'network': 'internal',
+        'owned': True,
     }
     base.update(patch)
     return base
@@ -182,7 +183,7 @@ class DeployApiServerTests(unittest.TestCase):
         def fake_deploy(**kwargs):
             started.set()
             self.assertEqual(kwargs.get('pull'), True)
-            self.assertEqual(kwargs.get('names'), ['web'])
+            self.assertEqual(kwargs.get('names'), ['worker'])
             self.assertIn('lock_handle', kwargs)
             finished.wait(timeout=2)
             return {'ok': True, 'status': 'idle', 'outcomes': [], 'detail': ''}
@@ -192,7 +193,7 @@ class DeployApiServerTests(unittest.TestCase):
         status, body = self._request(
             'POST',
             '/v1/deploy',
-            body={'pull': True, 'names': ['web']},
+            body={'pull': True, 'names': ['worker']},
         )
         self.assertEqual(status, 202)
         self.assertTrue(body['ok'])
