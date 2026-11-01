@@ -28,6 +28,60 @@ def preflight(directory):
     run('docker','compose','version')
 
 
+ENGINE_APPARMOR_PROFILE='runsub-engine'
+APPARMOR_INSTALL_HINT=('sudo install -m 0644 apparmor/runsub-engine /etc/apparmor.d/runsub-engine && '
+                       'sudo apparmor_parser -r /etc/apparmor.d/runsub-engine')
+
+
+def engine_profile_required():
+    """True when the rootless engine needs the named AppArmor profile: the host restricts
+    unprivileged user namespaces for unconfined processes (Ubuntu 23.10+) and the Docker
+    daemon actually applies AppArmor. Older AppArmor 3 hosts (Debian 12, Ubuntu 22.04) have
+    no restriction and cannot parse the profile, so they must not require it."""
+    try:restricted=Path('/proc/sys/kernel/apparmor_restrict_unprivileged_userns').read_text().strip()=='1'
+    except OSError:return False
+    if not restricted:return False
+    try:options=subprocess.check_output(['docker','info','--format','{{json .SecurityOptions}}'],text=True,timeout=60)
+    except (OSError,subprocess.SubprocessError):return False
+    return 'name=apparmor' in options
+
+
+def engine_security_opt(engine_image):
+    """AppArmor options for the engine. A privileged container is otherwise "unconfined", and
+    hosts with kernel.apparmor_restrict_unprivileged_userns=1 block unconfined processes from
+    using user namespaces, so rootless Docker-in-Docker cannot start (see apparmor/runsub-engine)."""
+    if not engine_profile_required():return []
+    try:
+        probe=subprocess.run(['docker','run','--rm','--pull','missing','--network','none','--privileged',
+                              '--security-opt','apparmor='+ENGINE_APPARMOR_PROFILE,'--entrypoint','true',engine_image],
+                             stdout=subprocess.DEVNULL,stderr=subprocess.PIPE,text=True,timeout=300)
+    except subprocess.TimeoutExpired:
+        raise ValueError('Timed out checking the engine image under AppArmor profile '+ENGINE_APPARMOR_PROFILE) from None
+    if probe.returncode:
+        detail=probe.stderr.strip()
+        if 'apparmor' not in detail.lower():
+            raise ValueError('Could not start the engine image to check its AppArmor profile:\n'+detail)
+        raise ValueError('AppArmor profile '+ENGINE_APPARMOR_PROFILE+' is not loaded on this host; the rootless engine '
+                         'cannot start without it. Run from this checkout: '+APPARMOR_INSTALL_HINT+'\n'+detail)
+    return ['apparmor='+ENGINE_APPARMOR_PROFILE]
+
+
+def upgrade_engine_security(compose_path):
+    """Give an existing installation's engine the AppArmor profile when this host needs it.
+    Re-running the installer otherwise restarts the old compose file, which would keep a
+    rootless engine that cannot start. Idempotent; leaves every other setting unchanged."""
+    compose=json.loads(compose_path.read_text())
+    engine=compose.get('services',{}).get('engine')
+    if not engine:return
+    current=engine.get('security_opt',[])
+    if 'apparmor='+ENGINE_APPARMOR_PROFILE in current:return
+    wanted=engine_security_opt(engine['image'])
+    if not wanted:return
+    engine['security_opt']=[option for option in current if not re.match(r'apparmor[:=]',option)]+wanted
+    compose_path.write_text(json.dumps(compose,indent=2))
+    print('Engine now runs under AppArmor profile '+ENGINE_APPARMOR_PROFILE+'.')
+
+
 def main():
     parser = argparse.ArgumentParser(description='Install one isolated Runsub client project')
     parser.add_argument('--project-id', required=True, type=uuid.UUID)
@@ -47,6 +101,8 @@ def main():
         if existing.get('project_id')!=str(args.project_id):parser.error('Installation belongs to another project')
         if args.uninstall:
             run('docker','compose','-f',str(root/'compose.json'),'down');return
+        try:upgrade_engine_security(root/'compose.json')
+        except ValueError as error:parser.error(str(error))
         run('docker','compose','-f',str(root/'compose.json'),'up','-d');return
     if args.uninstall:parser.error('No installation found at that project directory')
     if not args.repository or not all([args.python_image,args.docker_cli_image,args.engine_image]):parser.error('First installation requires repository and three approved image references')
@@ -54,7 +110,8 @@ def main():
     for image in [args.python_image, args.docker_cli_image, args.engine_image]:
         if not re.fullmatch(r'[a-zA-Z0-9._:/-]+@sha256:[a-f0-9]{64}', image):
             parser.error('All bootstrap images must be approved sha256-pinned references')
-    root = args.directory.resolve()
+    try:engine_security=engine_security_opt(args.engine_image)
+    except ValueError as error:parser.error(str(error))
     repository = args.repository.resolve(strict=True)
     if not repository.is_dir() or repository == Path('/') or ',' in str(repository):
         parser.error('Use a project repository directory')
@@ -80,7 +137,7 @@ def main():
     (root / 'client.json').write_text(json.dumps(config, indent=2))
     common = {'image': controller, 'read_only': True, 'cap_drop': ['ALL'], 'security_opt': ['no-new-privileges:true'], 'tmpfs': ['/tmp:size=64m'], 'restart': 'unless-stopped', 'mem_limit': '512m', 'cpus': 1, 'pids_limit': 128, 'volumes': [str(root / 'client.json') + ':/config/client.json:ro', 'state:/state']}
     services = {
-        'engine': {'image': args.engine_image, 'privileged': True, 'environment': {'DOCKER_TLS_CERTDIR': '', 'DOCKERD_ROOTLESS_ROOTLESSKIT_FLAGS': '-p 0.0.0.0:2375:2375/tcp'}, 'command': ['--host=tcp://0.0.0.0:2375','--tls=false'], 'volumes': ['engine:/home/rootless/.local/share/docker', str(repository) + ':/project:ro'], 'networks': ['engine'], 'restart': 'unless-stopped', 'mem_limit': '2g', 'cpus': 2, 'pids_limit': 512},
+        'engine': {'image': args.engine_image, 'privileged': True, 'environment': {'DOCKER_TLS_CERTDIR': '', 'DOCKERD_ROOTLESS_ROOTLESSKIT_FLAGS': '-p 0.0.0.0:2375:2375/tcp'}, 'command': ['--host=tcp://0.0.0.0:2375','--tls=false'], 'volumes': ['engine:/home/rootless/.local/share/docker', str(repository) + ':/project:ro'], 'networks': ['engine'], 'restart': 'unless-stopped', 'mem_limit': '2g', 'cpus': 2, 'pids_limit': 512, **({'security_opt': engine_security} if engine_security else {})},
         'worker': {**common, 'command': ['worker'], 'environment': {'DOCKER_HOST': 'tcp://engine:2375'}, 'networks': ['engine'], 'volumes': common['volumes'] + ['artifacts:/artifacts', str(repository) + ':/project:ro']},
         'sync': {**common, 'command': ['sync'], 'networks': ['control'], 'secrets': ['runner_token']}
     }

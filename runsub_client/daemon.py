@@ -81,6 +81,47 @@ def reconcile_yaml(config, state):
     )
 
 
+def wait_for_engine(max_delay=60, remind_every=600, sleep=time.sleep):
+    """Block until the project engine answers, backing off up to max_delay seconds.
+
+    The engine may still be starting, or may be failing for a host reason. Exiting here
+    would make the restart policy relaunch the worker in a tight loop and add load to
+    the host, so wait in place, say why, and remind every remind_every seconds. A missing
+    docker binary is a permanent image fault and is raised, not retried."""
+    delay, waited, next_notice = 1, 0, 0
+    while True:
+        try:
+            result = subprocess.run(['docker', 'info', '--format', '{{.ID}}'], stdout=subprocess.DEVNULL,
+                                    stderr=subprocess.PIPE, text=True, timeout=30)
+            if result.returncode == 0:
+                if waited:
+                    print('Project engine is reachable.', flush=True)
+                return
+            reason = (result.stderr or '').strip().splitlines()[-1:] or ['no error output']
+            reason = reason[0]
+        except subprocess.TimeoutExpired:
+            reason = 'docker info timed out'
+        if waited >= next_notice:
+            print('Waiting for the project engine to become reachable: ' + reason[:300], flush=True)
+            next_notice = waited + remind_every
+        sleep(delay)
+        waited += delay
+        delay = min(delay * 2, max_delay)
+
+
+def engine_job_containers(project_id, attempts=5, sleep=time.sleep):
+    """Startup listing of this project's job containers, tolerant of a brief engine blip."""
+    command = ['docker', 'ps', '--all', '--quiet', '--filter', 'label=runsub.project=' + project_id,
+               '--filter', 'label=runsub.workload=job']
+    for attempt in range(attempts):
+        try:
+            return subprocess.check_output(command, text=True, timeout=60).split()
+        except (subprocess.CalledProcessError, subprocess.TimeoutExpired):
+            if attempt == attempts - 1:
+                raise
+            wait_for_engine(sleep=sleep)
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser()
     parser.add_argument('--config')
@@ -357,11 +398,8 @@ def main(argv=None):
     with open(config['state_db'] + '.' + args.command + '.lock', 'w') as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         if args.command == 'worker':
-            containers = subprocess.check_output(
-                ['docker', 'ps', '--all', '--quiet', '--filter', 'label=runsub.project=' + state.project_id,
-                 '--filter', 'label=runsub.workload=job'],
-                text=True,
-            ).split()
+            wait_for_engine()
+            containers = engine_job_containers(state.project_id)
             if any(not re.fullmatch(r'[a-f0-9]{12,64}', identity) for identity in containers):
                 raise ValueError('Unexpected container identity')
             if containers:
