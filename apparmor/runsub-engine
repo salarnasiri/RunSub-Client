@@ -1,0 +1,35 @@
+# AppArmor profile for the Runsub project engine (rootless Docker-in-Docker).
+#
+# The engine container is already privileged, so this profile grants nothing
+# beyond what "unconfined" has. It exists because AppArmor treats the label
+# "unconfined" specially: with kernel.apparmor_restrict_unprivileged_userns=1
+# (the default since Ubuntu 23.10), an unconfined process that creates a user
+# namespace is moved into the "unprivileged_userns" profile, loses
+# CAP_SYS_ADMIN inside it, and rootlesskit fails with
+# "fork/exec /proc/self/exe: operation not permitted". A named profile with an
+# explicit userns rule is the supported way to allow this for one program
+# without turning the restriction off for the whole host. It follows the same
+# pattern as Ubuntu's own /etc/apparmor.d/rootlesskit.
+#
+# The profile has no attachment path: it applies only when Docker/runc (root)
+# selects it by name. Like every "unconfined + userns" profile, a process that can
+# change_profile into it gains user namespaces; set
+# kernel.apparmor_restrict_unprivileged_unconfined=1 so unprivileged processes
+# cannot switch into it.
+#
+# Needs AppArmor 4 (Ubuntu 23.10+). Older hosts have no user namespace
+# restriction, and the installer does not require this profile there.
+#
+# Install (once per host, from the checkout, on the client instance):
+#   sudo install -m 0644 apparmor/runsub-engine /etc/apparmor.d/runsub-engine
+#   sudo apparmor_parser -r /etc/apparmor.d/runsub-engine
+
+abi <abi/4.0>,
+include <tunables/global>
+
+profile runsub-engine flags=(unconfined) {
+  userns,
+
+  # Site-specific additions and overrides.
+  include if exists <local/runsub-engine>
+}

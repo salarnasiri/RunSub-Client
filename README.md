@@ -28,19 +28,38 @@ loopback only (`127.0.0.1:host:container`); they never publish on all interfaces
 Use a client-owned Linux VM with Docker Engine, Compose v2, Python 3.11+, sufficient
 UID mappings for rootless Docker, and read access to the project repository for UID
 65532 inside agents. Installation uses the local Docker CLI and builds containers;
-it does not install Docker or change system security settings.
+it does not install Docker or change system security settings (the AppArmor
+profile below is loaded by you, not by the installer).
 
 1. Create a project and client environment on the Runsub website. Save its scoped
    environment token privately. It is not a Runsub account password.
-2. Clone this repository and review a specific commit or release.
-3. Select approved digest-pinned Python, Docker CLI, and `docker:dind-rootless` images.
+2. **On the client instance**, clone this repository and review a specific commit or
+   release (`git clone https://github.com/salarnasiri/RunSub-Client.git && cd RunSub-Client`).
+3. If the host sets `kernel.apparmor_restrict_unprivileged_userns=1` (the default
+   since Ubuntu 23.10; check with `cat /proc/sys/kernel/apparmor_restrict_unprivileged_userns`),
+   load the engine's AppArmor profile once, as root, from the checkout directory:
+
+   ```sh
+   sudo install -m 0644 apparmor/runsub-engine /etc/apparmor.d/runsub-engine
+   sudo apparmor_parser -r /etc/apparmor.d/runsub-engine
+   ```
+
+   This is the installer's only host-level prerequisite. The profile grants the
+   privileged engine nothing beyond "unconfined"; it only gives it a name that is
+   allowed to create user namespaces. Without it, the host blocks rootless
+   Docker-in-Docker (`rootlesskit: fork/exec /proc/self/exe: operation not
+   permitted`) and the engine restarts forever. Do not set that sysctl to 0 instead:
+   it weakens every process on the host. Keep
+   `kernel.apparmor_restrict_unprivileged_unconfined=1` so unprivileged processes
+   cannot switch into the profile. The installer checks for the profile when the host
+   needs it and stops before changing anything if it is missing. Hosts without the
+   restriction (for example Debian 12, Ubuntu 22.04) skip this step.
+4. Select approved digest-pinned Python, Docker CLI, and `docker:dind-rootless` images.
    Python must be compatible with the Docker CLI binary (for example, Linux Alpine
    variants together). Bootstrap images are pulled/built only by the installer.
-4. Run the script **on the client instance**:
+5. Run the installer from the checkout directory:
 
 ```sh
-git clone https://github.com/salarnasiri/RunSub-Client.git
-cd RunSub-Client
 ./install.sh \
   --project-id YOUR_RUNSUB_PROJECT_UUID \
   --repository /srv/your-project \
@@ -54,7 +73,8 @@ The digest placeholders must be replaced with the actual approved 64-character
 SHA-256 values. The script prompts for the environment token without echoing it.
 It does not take credentials on its command line or download and execute a remote
 shell script. It creates a private installation directory. Re-running with the same project ID
-and directory restarts the existing stack without replacing its configuration.
+and directory restarts the existing stack without replacing its configuration, except
+that an engine missing the AppArmor profile (on hosts that need it) is given it first.
 `--uninstall` stops that project stack and preserves its data volumes. The agent image is copied into the isolated engine and runs by its
 immutable local image ID with `--pull=never`.
 
