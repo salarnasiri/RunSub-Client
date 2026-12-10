@@ -1,7 +1,7 @@
 """Locally approved, project-scoped profiles for long-lived services.
 
 The `strict` profile (connector.docker_command) is unchanged and is the only profile remote jobs can reach.
-`agent` and `deploy` services are declared in the local runner config only; nothing a remote job sends can
+`agent`, `deploy` and `job` services are declared in the local runner config only; nothing a remote job sends can
 select a profile, image, mount, network or command.
 """
 import os
@@ -21,10 +21,10 @@ LOOPBACK_PORT = re.compile(r'^127\.0\.0\.1:([0-9]{2,5}):([0-9]{2,5})$')
 # Docker's default set minus NET_RAW. Services keep these for parity; dropping more is a separate, deliberate step.
 CAPABILITIES = {'AUDIT_WRITE', 'CHOWN', 'DAC_OVERRIDE', 'FOWNER', 'FSETID', 'KILL', 'MKNOD', 'NET_BIND_SERVICE', 'SETFCAP', 'SETGID', 'SETPCAP', 'SETUID', 'SYS_CHROOT'}
 RESTART = {'no', 'unless-stopped', 'on-failure'}
-PROFILES = {'agent', 'deploy', 'service'}
+PROFILES = {'agent', 'deploy', 'service', 'job'}
 SOCKETS = {'/var/run/docker.sock', '/run/docker.sock'}
 SERVICE_KEYS = {'name', 'profile', 'image', 'command', 'env', 'env_files', 'volumes', 'network', 'cpus', 'memory',
-                'pids_limit', 'restart', 'ports', 'user', 'workdir', 'cap_add', 'docker_socket', 'read_only', 'healthcheck', 'stop_timeout', 'entrypoint', 'depends_on', 'enabled', 'owned'}
+                'pids_limit', 'restart', 'ports', 'user', 'workdir', 'cap_add', 'docker_socket', 'read_only', 'healthcheck', 'stop_timeout', 'entrypoint', 'depends_on', 'enabled', 'owned', 'timeout', 'lock_file', 'lock_mode'}
 DURATION = re.compile(r'^[1-9][0-9]{0,3}[sm]$')
 HEALTH_KEYS = {'command', 'interval', 'timeout', 'retries', 'start_period'}
 STATE_PATHS = {'/', '/etc', '/proc', '/sys', '/dev', '/boot', '/root'}
@@ -47,6 +47,8 @@ def _volume(entry, project_id, project_root):
     if not isinstance(entry, dict) or set(entry) - {'type', 'name', 'src', 'dst', 'readonly'}:
         raise ValueError('Invalid volume')
     destination = _path(entry.get('dst'), 'volume destination')
+    if destination in SOCKETS or destination.endswith('docker.sock'):
+        raise ValueError('Docker socket mounts are not allowed')
     readonly = entry.get('readonly', False)
     if type(readonly) is not bool:
         raise ValueError('Invalid volume readonly flag')
@@ -62,6 +64,8 @@ def _volume(entry, project_id, project_root):
     if source.rstrip('/') in STATE_PATHS or source == '/':
         raise ValueError('Refusing to bind a system directory')
     resolved = Path(source).resolve()
+    if str(resolved).endswith('docker.sock') or resolved in {Path('/run'), Path('/var/run')} or resolved.is_socket():
+        raise ValueError('Docker socket mounts are not allowed')
     if not resolved.is_relative_to(Path(project_root).resolve()):
         raise ValueError('Bind source must stay inside this project')
     return 'type=bind,src=%s,dst=%s%s' % (str(resolved), destination, ',readonly' if readonly else '')
@@ -76,9 +80,21 @@ def validate_service(service, project_id, project_root):
         raise ValueError('Invalid service name')
     profile = service.get('profile')
     if profile not in PROFILES:
-        raise ValueError('Service profile must be agent or deploy')
+        raise ValueError('Service profile must be agent, deploy, service or job')
     if not isinstance(service.get('image'), str) or not DIGEST.fullmatch(service['image']):
         raise ValueError('Use an approved digest-pinned image')
+    if profile == 'job':
+        if not service.get('command'):
+            raise ValueError('Job requires fixed command')
+        if type(service.get('timeout')) is not int or not 1 <= service['timeout'] <= 86400:
+            raise ValueError('Job requires bounded timeout')
+        _path(service.get('lock_file'), 'job lock file')
+        if service.get('lock_mode', 'runner') not in {'runner', 'script'}:
+            raise ValueError('Invalid job lock mode')
+        if service.get('restart', 'no') != 'no' or service.get('owned', False):
+            raise ValueError('Jobs cannot restart or be owned services')
+    elif {'timeout', 'lock_file', 'lock_mode'} & service.keys():
+        raise ValueError('Job settings require job profile')
     network = service.get('network')
     if not isinstance(network, str) or not NETWORK.fullmatch(network) or network in {'host', 'none'}:
         raise ValueError('Services need an explicit non-host network')
@@ -99,7 +115,7 @@ def validate_service(service, project_id, project_root):
         raise ValueError('Invalid memory')
     if pids is not None and (type(pids) is not int or not 1 <= pids <= 4096):
         raise ValueError('Invalid pids_limit')
-    restart = service.get('restart', 'unless-stopped')
+    restart = service.get('restart', 'no' if profile == 'job' else 'unless-stopped')
     if restart not in RESTART:
         raise ValueError('Invalid restart policy')
     capabilities = service.get('cap_add', [])
@@ -114,7 +130,7 @@ def validate_service(service, project_id, project_root):
     ports = service.get('ports', [])
     if not isinstance(ports, list) or any(not isinstance(item, str) or not LOOPBACK_PORT.fullmatch(item) for item in ports):
         raise ValueError('Only 127.0.0.1 port bindings are allowed')
-    if profile == 'agent' and ports:
+    if profile in {'agent', 'job'} and ports:
         raise ValueError('Agent services publish no ports')
     wants_socket = service.get('docker_socket', False)
     if type(wants_socket) is not bool:

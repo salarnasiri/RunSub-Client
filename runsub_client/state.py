@@ -17,6 +17,10 @@ class State:
         with self.db() as db:
             db.executescript('''
                 PRAGMA journal_mode=WAL;
+                CREATE TABLE IF NOT EXISTS job_cleanup(workflow_id TEXT PRIMARY KEY, container TEXT NOT NULL);
+                CREATE TABLE IF NOT EXISTS job_origins(job_id TEXT PRIMARY KEY, schedule_id TEXT NOT NULL);
+                CREATE TABLE IF NOT EXISTS job_retries(job_id TEXT PRIMARY KEY, ready_at REAL NOT NULL, deadline REAL NOT NULL);
+                CREATE TABLE IF NOT EXISTS local_job_results(run_id TEXT PRIMARY KEY, status TEXT NOT NULL, duration INTEGER NOT NULL, exit_code INTEGER);
                 CREATE TABLE IF NOT EXISTS identity(project_id TEXT PRIMARY KEY);
                 CREATE TABLE IF NOT EXISTS workflows(
                     id TEXT PRIMARY KEY, definition TEXT NOT NULL, revision INTEGER NOT NULL);
@@ -64,13 +68,17 @@ class State:
             db.close()
 
     @staticmethod
-    def workflow(value):
+    def workflow(value, local=False):
         if not isinstance(value, dict) or set(value) != {'steps'}:
             raise ValueError('Workflow must contain only steps')
         steps = value['steps']
         if not isinstance(steps, list) or not 1 <= len(steps) <= 20:
             raise ValueError('Workflow must have 1 to 20 steps')
         for step in steps:
+            if local and isinstance(step, dict) and step.get('kind') == 'job':
+                if set(step) != {'kind', 'job'} or not isinstance(step['job'], str) or not re.fullmatch(r'[a-z0-9][a-z0-9_.-]{0,62}', step['job']):
+                    raise ValueError('Local job step accepts only a job id')
+                continue
             if not isinstance(step, dict) or set(step) - {'kind', 'topic'} or step.get('kind') not in {'maintenance', 'content'}:
                 raise ValueError('Unsupported agent step')
             if step['kind'] == 'maintenance' and 'topic' in step:
@@ -170,8 +178,11 @@ class State:
 
     def configure(self, workflow_id, definition):
         self._reject_reserved_id(workflow_id)
-        definition = self.workflow(definition)
+        definition = self.workflow(definition, local=True)
         with self.db() as db:
+            db.execute('BEGIN IMMEDIATE')
+            if '"kind": "job"' in definition and db.execute("SELECT 1 FROM cron_schedules WHERE workflow_id=? AND concurrency='allow'", (workflow_id,)).fetchone():
+                raise ValueError('Local jobs require concurrency forbid')
             db.execute('INSERT INTO workflows VALUES(?,?,1) ON CONFLICT(id) DO UPDATE SET definition=excluded.definition,revision=revision+1', (workflow_id, definition))
 
     def schedule(self, schedule_id, workflow_id, interval_seconds, now=None):
@@ -187,6 +198,10 @@ class State:
         self._reject_reserved_id(schedule_id, 'schedule')
         self._reject_reserved_id(workflow_id)
         from .cron import Cron
+        with self.db() as db:
+            row = db.execute('SELECT definition FROM workflows WHERE id=?', (workflow_id,)).fetchone()
+        if row and '"kind": "job"' in row[0] and concurrency != 'forbid':
+            raise ValueError('Local jobs require concurrency forbid')
         Cron(expression,timezone)
         if missed not in {'skip','once','all'} or concurrency not in {'forbid','allow'}:raise ValueError('Invalid cron policy')
         now=time.time() if now is None else now
@@ -196,9 +211,12 @@ class State:
 
     def enqueue(self, workflow_id):
         with self.db() as db:
+            db.execute('BEGIN IMMEDIATE')
             row = db.execute('SELECT definition FROM workflows WHERE id=?', (workflow_id,)).fetchone()
             if not row:
                 raise ValueError('Unknown workflow')
+            if '"kind": "job"' in row[0] and db.execute("SELECT 1 FROM jobs WHERE workflow_id=? AND status IN('queued','running')", (workflow_id,)).fetchone():
+                raise ValueError('Local job workflow already active')
             identity = str(uuid.uuid4())
             db.execute("INSERT INTO jobs(id,workflow_id,definition,status,created_at) VALUES(?,?,?,'queued',?)", (identity, workflow_id, row[0], time.time()))
             return identity
@@ -220,11 +238,15 @@ class State:
                     if schedule['concurrency']=='forbid' and db.execute("SELECT 1 FROM jobs WHERE workflow_id=? AND status IN('queued','running')",(schedule['workflow_id'],)).fetchone():break
                     identity=str(uuid.uuid5(uuid.NAMESPACE_URL,self.project_id+'/cron/'+schedule['id']+'/'+str(minute)))
                     db.execute("INSERT OR IGNORE INTO jobs(id,workflow_id,definition,status,created_at) VALUES(?,?,?,'queued',?)",(identity,schedule['workflow_id'],schedule['definition'],now))
+                    db.execute('INSERT OR IGNORE INTO job_origins VALUES(?,?)', (identity, schedule['id']))
                 db.execute('UPDATE cron_schedules SET cursor=? WHERE id=?',(current,schedule['id']))
             for schedule in db.execute('SELECT s.*,w.definition FROM schedules s JOIN workflows w ON w.id=s.workflow_id WHERE enabled=1 AND next_at<=?', (now,)).fetchall():
+                if '"kind": "job"' in schedule['definition'] and db.execute("SELECT 1 FROM jobs WHERE workflow_id=? AND status IN('queued','running')", (schedule['workflow_id'],)).fetchone():
+                    continue
                 # Coalesce missed ticks into one run, avoiding an outage/restart storm.
                 identity = str(uuid.uuid5(uuid.NAMESPACE_URL, self.project_id + '/' + schedule['id'] + '/' + str(schedule['next_at'])))
                 db.execute("INSERT OR IGNORE INTO jobs(id,workflow_id,definition,status,created_at) VALUES(?,?,?,'queued',?)", (identity, schedule['workflow_id'], schedule['definition'], now))
+                db.execute('INSERT OR IGNORE INTO job_origins VALUES(?,?)', (identity, schedule['id']))
                 next_at = schedule['next_at'] + (int((now - schedule['next_at']) // schedule['interval_seconds']) + 1) * schedule['interval_seconds']
                 db.execute('UPDATE schedules SET next_at=? WHERE id=?', (next_at, schedule['id']))
 
@@ -245,10 +267,19 @@ class State:
     def next_job(self):
         with self.db() as db:
             db.execute('BEGIN IMMEDIATE')
-            row = db.execute("SELECT * FROM jobs WHERE status='queued' ORDER BY created_at,id LIMIT 1").fetchone()
+            row = db.execute("SELECT * FROM jobs WHERE status='queued' AND NOT EXISTS(SELECT 1 FROM job_retries r WHERE r.job_id=jobs.id AND r.ready_at > ?) ORDER BY created_at,id LIMIT 1", (time.time(),)).fetchone()
             if row:
                 db.execute("UPDATE jobs SET status='running' WHERE id=?", (row['id'],))
             return dict(row) if row else None
+
+    def retry_job(self, job_id, delay=600):
+        now = time.time()
+        with self.db() as db:
+            created = db.execute('SELECT created_at FROM jobs WHERE id=?', (job_id,)).fetchone()[0]
+            db.execute('INSERT OR IGNORE INTO job_retries VALUES(?,?,?)', (job_id, now + delay, created + 86400))
+            deadline = db.execute('SELECT deadline FROM job_retries WHERE job_id=?', (job_id,)).fetchone()[0]
+            db.execute('UPDATE job_retries SET ready_at=? WHERE job_id=?', (min(now + delay, deadline), job_id))
+            db.execute("UPDATE jobs SET status='queued' WHERE id=?", (job_id,))
 
     def result(self, job_id):
         with self.db() as db:

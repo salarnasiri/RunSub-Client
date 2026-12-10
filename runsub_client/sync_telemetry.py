@@ -1,7 +1,7 @@
 """Skip unchanged runner telemetry POSTs (fingerprint last-sent payload).
 
 Stable ticks still run plan/claim every SYNC_INTERVAL_SECONDS; only services,
-schedules, deploy, and manifest are elided when the allowlisted body matches
+schedules, deploy, jobs, and manifest are elided when the allowlisted body matches
 the last successful POST. Failed POSTs do not update the fingerprint so the
 next tick retries.
 """
@@ -13,7 +13,7 @@ import json
 # Raising this further is a follow-up only if sync remains hot after deploy.
 SYNC_INTERVAL_SECONDS = 15
 
-TELEMETRY_ACTIONS = frozenset({'services', 'schedules', 'deploy', 'manifest'})
+TELEMETRY_ACTIONS = frozenset({'services', 'schedules', 'deploy', 'manifest', 'jobs'})
 
 
 def payload_fingerprint(payload) -> str:

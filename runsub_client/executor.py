@@ -50,8 +50,10 @@ class Control:
         self.opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect())
 
     def post(self, action, payload):
-        if action not in {'claim', 'heartbeat', 'complete', 'resume', 'plan', 'identity', 'services', 'manifest', 'schedules', 'deploy'}:
+        if action not in {'claim', 'heartbeat', 'complete', 'resume', 'plan', 'identity', 'services', 'manifest', 'schedules', 'deploy', 'jobs'}:
             raise ValueError('Unsupported action')
+        if action == 'jobs':
+            self._validate_job_report(payload)
         if action == 'manifest':
             self._validate_manifest_report(payload)
         if action == 'schedules':
@@ -113,6 +115,20 @@ class Control:
         for item in warnings:
             if not isinstance(item, str) or len(item) > 200:
                 raise ValueError('Invalid manifest warning')
+
+    @staticmethod
+    def _validate_job_report(payload):
+        if not isinstance(payload, dict) or set(payload) != {'jobs'} or not isinstance(payload['jobs'], list) or len(payload['jobs']) > 20:
+            raise ValueError('Invalid local job report')
+        for row in payload['jobs']:
+            if not isinstance(row, dict) or set(row) != {'status', 'durationMs', 'exitCode'}:
+                raise ValueError('Invalid local job report fields')
+            if row['status'] not in {'passed', 'skipped', 'retry', 'timeout', 'failed', 'refused'}:
+                raise ValueError('Invalid local job status')
+            if type(row['durationMs']) is not int or not 0 <= row['durationMs'] <= 86400000:
+                raise ValueError('Invalid local job duration')
+            if row['exitCode'] is not None and (type(row['exitCode']) is not int or not 0 <= row['exitCode'] <= 255):
+                raise ValueError('Invalid local job exit code')
 
     @staticmethod
     def _validate_schedule_report(payload):
