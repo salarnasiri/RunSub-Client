@@ -17,6 +17,7 @@ class State:
         with self.db() as db:
             db.executescript('''
                 PRAGMA journal_mode=WAL;
+                CREATE TABLE IF NOT EXISTS job_audit_pending(container TEXT PRIMARY KEY, record TEXT NOT NULL);
                 CREATE TABLE IF NOT EXISTS job_cleanup(workflow_id TEXT PRIMARY KEY, container TEXT NOT NULL);
                 CREATE TABLE IF NOT EXISTS job_origins(job_id TEXT PRIMARY KEY, schedule_id TEXT NOT NULL);
                 CREATE TABLE IF NOT EXISTS job_retries(job_id TEXT PRIMARY KEY, ready_at REAL NOT NULL, deadline REAL NOT NULL);

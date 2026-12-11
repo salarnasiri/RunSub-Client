@@ -107,7 +107,9 @@ Use the finite worker script, not an infinite weekly polling wrapper.
 The timeout bounds Docker wait. Docker start and cleanup each have a separate
 30 second bound. Cleanup is attempted even after an ambiguous start response.
 Cleanup failure records failure and blocks further starts of that workflow
-until successful worker startup cleanup. Containers carry the existing job workload label
+until removal is confirmed. Failed or ambiguous removal is retried while the
+worker retains the workflow lock and, in runner mode, the shared script lock.
+Other work waits for cleanup. Containers carry the existing job workload label
 so worker startup can clean up interrupted containers before marking runs
 interrupted. A restart does not replay interrupted work automatically.
 
@@ -115,8 +117,10 @@ interrupted. A restart does not replay interrupted work automatically.
 
 Every invocation appends JSON to `<state_db>.jobs.jsonl` (0600). Events include
 `started`, `skipped-lock`, `skipped-window`, `refused-not-allowlisted`,
-`refused-configuration` and `finished`. Records include job, workflow, originating
-schedule when present, run id, start/end times, duration, exit code and mapped
+`refused-configuration`, `finished` and `recovered`. Restart recovery records a failed
+terminal result with the saved identity after interrupted containers are removed.
+Records include job, workflow, originating schedule when present, run id,
+start/end times, duration, exit code and mapped
 outcome. They contain no output, prompts, env values or commands. Output remains
 in the local container and is never read by the executor.
 

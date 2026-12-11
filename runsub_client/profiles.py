@@ -253,6 +253,32 @@ def validate_wrap(wrap):
     return {'compose_project': project, 'name_prefix': prefix, 'docker_host': host, 'mutate': mutate}
 
 
+def controller_services(config, project_root):
+    """Translate repository paths into the controller's mounted repository."""
+    source = Path(config.get('project_root', project_root))
+    target = Path(project_root)
+
+    def translate(value):
+        path = Path(value)
+        if path.is_absolute() and path.is_relative_to(source):
+            return str(target / path.relative_to(source))
+        return value
+
+    services = []
+    for entry in config.get('services', []):
+        entry = dict(entry)
+        entry['volumes'] = [{**volume, 'src': translate(volume['src'])}
+                            if volume.get('type') == 'bind' else dict(volume)
+                            for volume in entry.get('volumes', [])]
+        entry['env_files'] = [translate(item) for item in entry.get('env_files', [])]
+        if 'lock_file' in entry:
+            entry['lock_file'] = translate(entry['lock_file'])
+            if not Path(entry['lock_file']).is_relative_to(target):
+                raise ValueError('Job lock must stay inside the mounted project')
+        services.append(entry)
+    return {**config, 'project_root': str(target), 'services': services}
+
+
 def validate_services(config):
     project_id = str(uuid.UUID(config['project_id']))
     project_root = config.get('project_root','/project')

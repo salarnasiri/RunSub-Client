@@ -149,10 +149,8 @@ def main():
         definitions=json.loads(args.services.read_text())
         definitions={**definitions,'project_id':project_id,'project_root':str(repository)}
         validate_services(definitions)
-        for service in definitions.get('services',[]):
-            for volume in service.get('volumes',[]):
-                if volume.get('type')=='bind':volume['src']='/project/'+str(Path(volume['src']).resolve().relative_to(repository))
-            service['env_files']=['/project/'+str(Path(item).resolve().relative_to(repository)) if Path(item).is_absolute() else item for item in service.get('env_files',[])]
+        from runsub_client.profiles import controller_services
+        definitions = controller_services(definitions, '/project')
         (root/'services.json').write_text(json.dumps(definitions,indent=2))
         config['service_config']='/config/services.json'
         (root/'client.json').write_text(json.dumps(config,indent=2))

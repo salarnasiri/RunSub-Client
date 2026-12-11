@@ -1,6 +1,9 @@
 import fcntl
+import hashlib
 import json
+import os
 import subprocess
+import sys
 import tempfile
 import unittest
 from datetime import datetime, timezone
@@ -8,7 +11,7 @@ from pathlib import Path
 from unittest.mock import Mock, patch
 
 from runsub_client import profiles
-from runsub_client.daemon import work_once
+from runsub_client.daemon import work_once, main
 from runsub_client.executor import Control, validate_job
 from runsub_client.local_jobs import execute_local_job, job_report
 from runsub_client.state import State
@@ -205,12 +208,18 @@ class LocalJobTests(unittest.TestCase):
         self.assertEqual(self.execute()['status'], 'refused')
         self.docker.assert_not_called()
         secret.chmod(0o600)
+        removals = 0
         def cleanup_failure(args, **kwargs):
+            nonlocal removals
             if args[1] == 'rm':
-                raise subprocess.TimeoutExpired(args, 30)
+                removals += 1
+                if removals == 1:
+                    raise subprocess.TimeoutExpired(args, 30)
             return self.response(args, **kwargs)
         self.docker.side_effect = cleanup_failure
-        self.assertEqual(self.execute()['status'], 'failed')
+        with patch('runsub_client.local_jobs.time.sleep'):
+            self.assertEqual(self.execute()['status'], 'failed')
+        self.assertEqual(removals, 2)
         self.assertEqual(self.events()[-1]['event'], 'finished')
 
     def test_usage_limit_persists_without_failure(self):
@@ -227,14 +236,128 @@ class LocalJobTests(unittest.TestCase):
         self.assertEqual(job_report(self.state)['jobs'][0]['status'], 'retry')
         self.assertIsNone(self.state.next_job())
 
-    def test_failed_cleanup_blocks_later_start(self):
-        def fail_remove(args, **kwargs):
-            return subprocess.CompletedProcess(args, 1 if args[1] == 'rm' else 0, b'0')
-        self.docker.side_effect = fail_remove
-        self.assertEqual(self.execute()['status'], 'failed')
-        self.docker.reset_mock()
-        self.assertEqual(self.execute()['status'], 'refused')
-        self.docker.assert_not_called()
+    def test_failed_cleanup_retains_locks_against_external_contender(self):
+        workflow_lock = self.state.path + '.job-' + hashlib.sha256(b'weekly').hexdigest() + '.lock'
+        contender = ("import fcntl,sys; f=open(sys.argv[1]); "
+                     "fcntl.flock(f,fcntl.LOCK_EX|fcntl.LOCK_NB)")
+        for failure in ['error', 'timeout']:
+            with self.subTest(failure=failure):
+                removals = 0
+                def fail_remove(args, **kwargs):
+                    nonlocal removals
+                    if args[1] == 'wait':
+                        raise subprocess.TimeoutExpired(args, 60)
+                    if args[1] == 'rm':
+                        removals += 1
+                        if removals == 1:
+                            if failure == 'timeout':
+                                raise subprocess.TimeoutExpired(args, 30)
+                            return subprocess.CompletedProcess(args, 1, b'')
+                    if args[1] == 'ps':
+                        return subprocess.CompletedProcess(args, 0, b'container-id')
+                    return self.response(args, **kwargs)
+                def check_exclusion(_):
+                    for lock in [self.lock, workflow_lock]:
+                        attempt = subprocess.run([sys.executable, '-c', contender, str(lock)],
+                                                 capture_output=True)
+                        self.assertNotEqual(attempt.returncode, 0)
+                        self.assertIn(b'BlockingIOError', attempt.stderr)
+                    with self.state.db() as db:
+                        self.assertEqual(db.execute('SELECT count(*) FROM job_cleanup').fetchone()[0], 1)
+                self.docker.side_effect = fail_remove
+                with patch('runsub_client.local_jobs.time.sleep', side_effect=check_exclusion) as sleep:
+                    self.assertEqual(self.execute()['status'], 'failed')
+                sleep.assert_called_once_with(1)
+                self.assertEqual(removals, 2)
+                for lock in [self.lock, workflow_lock]:
+                    self.assertEqual(subprocess.run([sys.executable, '-c', contender, str(lock)],
+                                                   capture_output=True).returncode, 0)
+
+    def test_lost_removal_response_confirms_absence_before_unlocking(self):
+        def lost_response(args, **kwargs):
+            return subprocess.CompletedProcess(args, 1 if args[1] == 'rm' else 0,
+                                               b'0' if args[1] == 'wait' else b'')
+        self.docker.side_effect = lost_response
+        self.assertEqual(self.execute()['status'], 'passed')
+        self.assertEqual(self.docker.call_args.args[0][1], 'ps')
+
+    def test_installer_shaped_paths_use_controller_repository(self):
+        secret = self.root / 'worker.env'
+        secret.write_text('PROVIDER_KEY=private-value\n')
+        secret.chmod(0o600)
+        # Older installers retained the host root and lock but remapped other paths.
+        self.host['project_root'] = '/srv/example-repository'
+        self.service.update(lock_file='/srv/example-repository/worker.lock',
+                            env_files=[str(secret)],
+                            volumes=[{'type': 'bind', 'src': str(self.root), 'dst': '/workspace'}])
+        self.config['project_repositories'] = {P: str(self.root)}
+        self.write_config()
+        self.assertEqual(self.execute()['status'], 'passed')
+        argv = self.docker.call_args_list[0].args[0]
+        self.assertIn('type=bind,src=' + str(self.root) + ',dst=/workspace', argv)
+        self.assertEqual(self.docker.call_args_list[0].kwargs['env']['PROVIDER_KEY'], 'private-value')
+        with patch('runsub_client.local_jobs.os.open', wraps=os.open) as opened:
+            self.assertEqual(self.execute()['status'], 'passed')
+        lock_call = next(call for call in opened.call_args_list if call.args[0] == self.lock)
+        self.assertEqual(lock_call.args[1] & os.O_ACCMODE, os.O_RDONLY)
+
+    def test_restart_audits_interrupted_local_job_before_cleanup_state_is_deleted(self):
+        class Crash(BaseException):
+            pass
+        def crash_on_launch(args, **kwargs):
+            raise Crash()
+        with self.state.db() as db:
+            db.execute('INSERT INTO job_origins VALUES(?,?)', (self.identity, 'weekly-schedule'))
+        self.docker.side_effect = crash_on_launch
+        with self.assertRaises(Crash):
+            self.execute()
+        self.assertEqual([event['event'] for event in self.events()], ['started'])
+        reopened = State(self.state.path, P)
+        config = {**self.config, 'project_id': P, 'state_db': reopened.path}
+        client = self.root / 'client.json'
+        client.write_text(json.dumps(config))
+        def removed(args, **kwargs):
+            self.assertEqual(args[1:3], ['rm', '--force'])
+            with reopened.db() as db:
+                self.assertEqual(db.execute('SELECT count(*) FROM job_cleanup').fetchone()[0], 1)
+            self.assertEqual(len(self.events()), 1)
+        with patch('runsub_client.daemon.wait_for_engine'), \
+                patch('runsub_client.daemon.engine_job_containers', return_value=['a' * 12]), \
+                patch('runsub_client.daemon.subprocess.run', side_effect=subprocess.CalledProcessError(1, 'docker')):
+            with self.assertRaises(subprocess.CalledProcessError):
+                main(['--config', str(client), 'worker'])
+        self.assertEqual(len(self.events()), 1)
+        with reopened.db() as db:
+            self.assertEqual(db.execute('SELECT status FROM jobs WHERE id=?', (self.identity,)).fetchone()[0], 'running')
+            self.assertEqual(db.execute('SELECT count(*) FROM job_audit_pending').fetchone()[0], 1)
+        from runsub_client.local_jobs import recover_local_jobs
+        with patch('runsub_client.local_jobs.append_audit', side_effect=OSError('audit unavailable')):
+            with self.assertRaises(OSError):
+                recover_local_jobs(reopened)
+        with reopened.db() as db:
+            self.assertEqual(db.execute('SELECT count(*) FROM job_cleanup').fetchone()[0], 1)
+            self.assertEqual(db.execute('SELECT count(*) FROM job_audit_pending').fetchone()[0], 1)
+        with patch('runsub_client.daemon.wait_for_engine'), \
+                patch('runsub_client.daemon.engine_job_containers', return_value=['a' * 12]), \
+                patch('runsub_client.daemon.subprocess.run', side_effect=removed), \
+                patch('runsub_client.daemon.reconcile_yaml'), \
+                patch('runsub_client.daemon.work_once', side_effect=Crash):
+            with self.assertRaises(Crash):
+                main(['--config', str(client), 'worker'])
+        record = self.events()[-1]
+        self.assertEqual(record['event'], 'recovered')
+        for key in ['job', 'workflow', 'run', 'schedule', 'start']:
+            self.assertEqual(record[key], self.events()[0][key])
+        self.assertEqual(record['status'], 'failed')
+        self.assertEqual(record['exitCode'], 137)
+        self.assertGreaterEqual(record['end'], record['start'])
+        self.assertEqual(reopened.result(self.identity)['errorCode'], 'interrupted')
+        self.assertEqual(job_report(reopened)['jobs'][0]['status'], 'failed')
+        with reopened.db() as db:
+            self.assertEqual(db.execute('SELECT count(*) FROM job_cleanup').fetchone()[0], 0)
+            self.assertEqual(db.execute('SELECT count(*) FROM job_audit_pending').fetchone()[0], 0)
+        recover_local_jobs(reopened)
+        self.assertEqual(len(self.events()), 2)
 
     def test_jobs_telemetry_is_sent_once_and_never_contains_audit(self):
         from runsub_client.sync_telemetry import SyncTelemetry

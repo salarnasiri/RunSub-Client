@@ -19,25 +19,45 @@ def job_report(state):
     return {'jobs': [{'status': row[0], 'durationMs': row[1], 'exitCode': row[2]} for row in rows]}
 
 
+def append_audit(state, record):
+    fd = os.open(state.path + '.jobs.jsonl', os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW, 0o600)
+    with os.fdopen(fd, 'a') as stream:
+        os.fchmod(stream.fileno(), 0o600)
+        stream.write(json.dumps(record, sort_keys=True) + '\n')
+        stream.flush()
+        os.fsync(stream.fileno())
+
+
+def recover_local_jobs(state):
+    """Called only after startup has confirmed removal of interrupted containers."""
+    with state.db() as db:
+        pending = db.execute('SELECT container,record FROM job_audit_pending').fetchall()
+    for row in pending:
+        identity = json.loads(row['record'])
+        end = time.time()
+        result = {'status': 'failed', 'exitCode': 137,
+                  'durationMs': min(86400000, max(0, int((end - identity['start']) * 1000)))}
+        append_audit(state, {**identity, 'event': 'recovered', 'end': end, **result})
+        with state.db() as db:
+            db.execute('INSERT OR REPLACE INTO local_job_results VALUES(?,?,?,?)',
+                       (identity['run'], result['status'], result['durationMs'], result['exitCode']))
+            db.execute('DELETE FROM job_audit_pending WHERE container=?', (row['container'],))
+    with state.db() as db:
+        db.execute('DELETE FROM job_cleanup')
+
+
 def execute_local_job(config, state, job, job_id, run=subprocess.run, clock=time.monotonic):
     start = time.time()
     measured = clock()
     result = {'status': 'refused', 'durationMs': 0, 'exitCode': None}
-    audit_path = state.path + '.jobs.jsonl'
+    with state.db() as db:
+        origin = db.execute('SELECT schedule_id FROM job_origins WHERE job_id=?', (job['id'],)).fetchone()
+    identity = {'job': job_id, 'workflow': job['workflow_id'], 'run': job['id'],
+                'start': start, 'schedule': origin[0] if origin else None}
 
     def audit(event):
         result['durationMs'] = min(86400000, max(0, int((clock() - measured) * 1000)))
-        record = {'event': event, 'job': job_id, 'workflow': job['workflow_id'],
-                  'run': job['id'], 'start': start, 'end': time.time(), **result}
-        with state.db() as db:
-            origin = db.execute('SELECT schedule_id FROM job_origins WHERE job_id=?', (job['id'],)).fetchone()
-        record['schedule'] = origin[0] if origin else None
-        fd = os.open(audit_path, os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW, 0o600)
-        with os.fdopen(fd, 'a') as stream:
-            os.fchmod(stream.fileno(), 0o600)
-            stream.write(json.dumps(record, sort_keys=True) + '\n')
-            stream.flush()
-            os.fsync(stream.fileno())
+        append_audit(state, {**identity, 'event': event, 'end': time.time(), **result})
 
     locks = []
     name = 'runsub-' + state.project_id + '-local-job-' + job['id']
@@ -61,6 +81,9 @@ def execute_local_job(config, state, job, job_id, run=subprocess.run, clock=time
         if host.get('project_id', state.project_id) != state.project_id:
             raise ValueError('Project mismatch')
         host = {**host, 'project_id': state.project_id}
+        repositories = config.get('project_repositories') or {}
+        root = repositories.get(state.project_id, config.get('project_root', host.get('project_root', '/project')))
+        host = profiles.controller_services(host, root)
         services = profiles.validate_services(host)
         service = next((entry for entry in services if entry['name'] == job_id and entry['profile'] == 'job'), None)
         if service is None or not service.get('enabled', True):
@@ -71,7 +94,7 @@ def execute_local_job(config, state, job, job_id, run=subprocess.run, clock=time
         lock_path = Path(service['lock_file'])
         if lock_path.is_symlink():
             raise ValueError('Symlink lock refused')
-        shared = os.open(lock_path, os.O_RDWR | os.O_NOFOLLOW)
+        shared = os.open(lock_path, os.O_RDONLY | os.O_NOFOLLOW)
         locks.append(shared)
         if not stat.S_ISREG(os.fstat(shared).st_mode):
             raise ValueError('Regular lock required')
@@ -103,10 +126,11 @@ def execute_local_job(config, state, job, job_id, run=subprocess.run, clock=time
             # Existing flock scripts acquire this same inode themselves. Workflow lock stays held.
             fcntl.flock(shared, fcntl.LOCK_UN)
         result['status'] = 'running'
-        audit('started')
         with state.db() as db:
             db.execute('INSERT INTO job_cleanup VALUES(?,?)', (job['workflow_id'], name))
+            db.execute('INSERT INTO job_audit_pending VALUES(?,?)', (name, json.dumps(identity)))
         created = True  # Include ambiguous Docker response loss in cleanup.
+        audit('started')
         launched = docker(args)
         if launched.returncode:
             result.update(status='failed', exitCode=125)
@@ -127,18 +151,26 @@ def execute_local_job(config, state, job, job_id, run=subprocess.run, clock=time
     finally:
         try:
             if created:
-                try:
-                    removed = docker(['docker', 'rm', '--force', name])
-                    if removed.returncode:
-                        result.update(status='failed', exitCode=125)
-                    else:
-                        with state.db() as db:
-                            db.execute('DELETE FROM job_cleanup WHERE workflow_id=?', (job['workflow_id'],))
-                except (OSError, subprocess.SubprocessError):
+                # An ambiguous removal must not release either exclusion lock.
+                # Keep the worker here until Docker confirms container removal.
+                while True:
+                    try:
+                        removed = docker(['docker', 'rm', '--force', name])
+                        if removed.returncode == 0:
+                            break
+                        remaining = docker(['docker', 'ps', '--all', '--quiet', '--filter', 'name=^/' + name + '$'])
+                        if remaining.returncode == 0 and not remaining.stdout.strip():
+                            break
+                    except (OSError, subprocess.SubprocessError):
+                        pass
                     result.update(status='failed', exitCode=125)
+                    time.sleep(1)
             result['durationMs'] = min(86400000, max(0, int((clock() - measured) * 1000)))
             if created:
                 audit('finished')
+                with state.db() as db:
+                    db.execute('DELETE FROM job_cleanup WHERE workflow_id=?', (job['workflow_id'],))
+                    db.execute('DELETE FROM job_audit_pending WHERE container=?', (name,))
             with state.db() as db:
                 db.execute('INSERT OR REPLACE INTO local_job_results VALUES(?,?,?,?)',
                            (job['id'], result['status'], result['durationMs'], result['exitCode']))

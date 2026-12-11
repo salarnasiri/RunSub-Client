@@ -311,9 +311,10 @@ def main(argv=None):
     config = json.loads(Path(args.config).read_text())
     state = State(config['state_db'], config['project_id'])
     if args.command == 'jobs':
-        from .profiles import validate_services
+        from .profiles import controller_services, validate_services
         host = json.loads(Path(config['service_config']).read_text())
-        host = {**host, 'project_id': state.project_id}
+        from .manifest_apply import project_root_from_config
+        host = controller_services({**host, 'project_id': state.project_id}, project_root_from_config(config))
         print(json.dumps([entry['name'] for entry in validate_services(host) if entry['profile'] == 'job']))
         return
     if args.command == 'workflow':
@@ -425,8 +426,8 @@ def main(argv=None):
                 raise ValueError('Unexpected container identity')
             if containers:
                 subprocess.run(['docker', 'rm', '--force', *containers], check=True, timeout=30)
-            with state.db() as db:
-                db.execute('DELETE FROM job_cleanup')
+            from .local_jobs import recover_local_jobs
+            recover_local_jobs(state)
             state.recover()
             while True:
                 try:
