@@ -82,9 +82,14 @@ once per cursor window. Usage-limit retries retain that occurrence rather than
 creating another weekly run, wait 10 minutes, and expire 24 hours after the
 original occurrence was queued. Expired retries are skipped without starting.
 
-The shared operator lock is opened without creation or truncation. A missing,
+The shared operator lock is opened nonblocking, without creation or truncation. A missing,
 symlinked or non-regular lock refuses execution. The operator must keep its inode
 stable; never delete or replace a lock used by a running worker.
+
+The complete job lifecycle runs in a separate process and session. That process
+owns the locks, waits for the container, confirms removal and writes the final
+audit, even if the scheduling worker exits, crashes or receives SIGTERM or
+SIGKILL. Worker process group signals do not reach the job executor.
 
 In `runner` mode RunSub holds this lock until container cleanup, excluding host
 scripts that flock the same file. The job command must not acquire it again.
@@ -108,7 +113,7 @@ The timeout bounds Docker wait. Docker start and cleanup each have a separate
 30 second bound. Cleanup is attempted even after an ambiguous start response.
 Cleanup failure records failure and blocks further starts of that workflow
 until removal is confirmed. Failed or ambiguous removal is retried while the
-worker retains the workflow lock and, in runner mode, the shared script lock.
+job executor retains the workflow lock and, in runner mode, the shared script lock.
 Other work waits for cleanup. Containers carry the existing job workload label
 so worker startup can clean up interrupted containers before marking runs
 interrupted. A restart does not replay interrupted work automatically.

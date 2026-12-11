@@ -5,6 +5,7 @@ import json
 import os
 import stat
 import subprocess
+import sys
 import time
 from pathlib import Path
 
@@ -46,7 +47,25 @@ def recover_local_jobs(state):
         db.execute('DELETE FROM job_cleanup')
 
 
-def execute_local_job(config, state, job, job_id, run=subprocess.run, clock=time.monotonic):
+def execute_local_job(config, state, job, job_id):
+    """Run the complete lock/container lifecycle independently of the worker.
+
+    The child starts a new session so worker termination (including a signal to
+    its process group) cannot release exclusion while detached work continues.
+    Only the child owns the locks and it releases them after confirmed cleanup.
+    """
+    payload = json.dumps({'config': config, 'state_path': state.path,
+                          'project_id': state.project_id, 'job': dict(job), 'job_id': job_id})
+    with subprocess.Popen([sys.executable, '-m', 'runsub_client.local_jobs'],
+                          stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                          start_new_session=True) as process:
+        output, _ = process.communicate(payload.encode())
+        if process.returncode:
+            raise RuntimeError('Local job executor failed')
+    return json.loads(output)
+
+
+def _execute_local_job(config, state, job, job_id, run=subprocess.run, clock=time.monotonic):
     start = time.time()
     measured = clock()
     result = {'status': 'refused', 'durationMs': 0, 'exitCode': None}
@@ -94,7 +113,7 @@ def execute_local_job(config, state, job, job_id, run=subprocess.run, clock=time
         lock_path = Path(service['lock_file'])
         if lock_path.is_symlink():
             raise ValueError('Symlink lock refused')
-        shared = os.open(lock_path, os.O_RDONLY | os.O_NOFOLLOW)
+        shared = os.open(lock_path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
         locks.append(shared)
         if not stat.S_ISREG(os.fstat(shared).st_mode):
             raise ValueError('Regular lock required')
@@ -178,3 +197,17 @@ def execute_local_job(config, state, job, job_id, run=subprocess.run, clock=time
             for fd in reversed(locks):
                 os.close(fd)
     return result
+
+
+if __name__ == '__main__':
+    from .state import State
+
+    request = json.load(sys.stdin)
+    result = _execute_local_job(request['config'], State(request['state_path'], request['project_id']),
+                                request['job'], request['job_id'])
+    try:
+        os.write(sys.stdout.fileno(), json.dumps(result).encode())
+    except BrokenPipeError:
+        # The scheduling worker may have died. Cleanup and durable audit are
+        # already complete; no reader is needed to finish the job safely.
+        pass

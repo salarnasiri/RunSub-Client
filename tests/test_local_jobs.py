@@ -2,9 +2,13 @@ import fcntl
 import hashlib
 import json
 import os
+import signal
+import stat
 import subprocess
 import sys
 import tempfile
+import time
+import textwrap
 import unittest
 from datetime import datetime, timezone
 from pathlib import Path
@@ -13,7 +17,7 @@ from unittest.mock import Mock, patch
 from runsub_client import profiles
 from runsub_client.daemon import work_once, main
 from runsub_client.executor import Control, validate_job
-from runsub_client.local_jobs import execute_local_job, job_report
+from runsub_client.local_jobs import _execute_local_job, job_report
 from runsub_client.state import State
 from runsub_client.supervisor import Supervisor
 
@@ -49,7 +53,7 @@ class LocalJobTests(unittest.TestCase):
         return subprocess.CompletedProcess(args, 0, b'')
 
     def execute(self, job_id='worker'):
-        return execute_local_job(self.config, self.state, self.job, job_id, run=self.docker)
+        return _execute_local_job(self.config, self.state, self.job, job_id, run=self.docker)
 
     def events(self):
         return [json.loads(line) for line in Path(self.state.path + '.jobs.jsonl').read_text().splitlines()]
@@ -97,6 +101,127 @@ class LocalJobTests(unittest.TestCase):
             self.assertEqual(self.execute()['exitCode'], 10)
         self.docker.assert_not_called()
         self.assertEqual(self.events()[-1]['event'], 'skipped-lock')
+
+    def wait_for(self, predicate):
+        deadline = time.monotonic() + 10
+        while not predicate():
+            if time.monotonic() >= deadline:
+                self.fail('Timed out waiting for local job process')
+            time.sleep(0.02)
+
+    def test_fifo_lock_is_refused_without_waiting_for_writer(self):
+        self.lock.unlink()
+        os.mkfifo(self.lock)
+        code = ("import json,sys; from runsub_client.local_jobs import _execute_local_job; "
+                "from runsub_client.state import State; r=json.loads(sys.argv[1]); "
+                "print(json.dumps(_execute_local_job(r['config'], "
+                "State(r['state_path'], r['project_id']), r['job'], 'worker')))")
+        payload = json.dumps({'config': self.config, 'state_path': self.state.path,
+                              'project_id': P, 'job': dict(self.job)})
+        completed = subprocess.run([sys.executable, '-c', code, payload],
+                                   capture_output=True, timeout=5, check=True)
+        self.assertEqual(json.loads(completed.stdout)['status'], 'refused')
+        self.assertEqual(self.events()[-1]['event'], 'refused-configuration')
+        self.assertFalse(stat.S_ISREG(self.lock.stat().st_mode))
+
+    def test_worker_death_preserves_exclusion_while_detached_job_runs(self):
+        # Fake only the engine: use real processes, locks and worker/executor IPC.
+        # No real Docker daemon or running container is accessed by this test.
+        docker = self.root / 'docker'
+        docker.write_text('#!' + sys.executable + '\n' + textwrap.dedent(r"""
+            import os, signal, subprocess, sys, time
+            from pathlib import Path
+            root = Path(__file__).parent
+            running, ready, release = [root / p for p in ('running', 'ready', 'release')]
+            command = sys.argv[1]
+            if command == 'run':
+                child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(120)'],
+                                         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                         stderr=subprocess.DEVNULL, start_new_session=True)
+                running.write_text(str(child.pid))
+            elif command == 'wait':
+                ready.write_text(str(os.getppid()))
+                while not release.exists():
+                    time.sleep(0.02)
+                print(0)
+            elif command == 'rm':
+                if running.exists():
+                    os.kill(int(running.read_text()), signal.SIGTERM)
+                    running.unlink()
+            elif command == 'ps' and running.exists():
+                print('fake-container')
+        """))
+        docker.chmod(0o700)
+        worker_code = textwrap.dedent("""
+            import json, os, sys, threading, time
+            from pathlib import Path
+            from runsub_client.local_jobs import execute_local_job
+            from runsub_client.state import State
+            request = json.loads(sys.argv[1])
+            def crash():
+                while not Path(request['crash']).exists():
+                    time.sleep(0.02)
+                os._exit(7)
+            threading.Thread(target=crash, daemon=True).start()
+            print(json.dumps(execute_local_job(request['config'],
+                State(request['state_path'], request['project_id']), request['job'], 'worker')))
+        """)
+        contender = ("import fcntl,sys; f=open(sys.argv[1]); "
+                     "fcntl.flock(f,fcntl.LOCK_EX|fcntl.LOCK_NB)")
+        workflow_lock = self.state.path + '.job-' + hashlib.sha256(b'weekly').hexdigest() + '.lock'
+        for death in [signal.SIGTERM, signal.SIGKILL, 'crash', None]:
+            with self.subTest(death=death):
+                for name in ['ready', 'release', 'crash']:
+                    (self.root / name).unlink(missing_ok=True)
+                payload = json.dumps({'config': self.config, 'state_path': self.state.path,
+                                      'project_id': P, 'job': dict(self.job),
+                                      'crash': str(self.root / 'crash')})
+                worker = subprocess.Popen([sys.executable, '-c', worker_code, payload],
+                                          env={**os.environ, 'PATH': str(self.root) + os.pathsep + os.environ['PATH']},
+                                          stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True)
+                executor_pid = container_pid = None
+                try:
+                    self.wait_for((self.root / 'ready').exists)
+                    executor_pid = int((self.root / 'ready').read_text())
+                    container_pid = int((self.root / 'running').read_text())
+                    if death == 'crash':
+                        (self.root / 'crash').touch()
+                    elif death is not None:
+                        os.killpg(worker.pid, death)
+                    if death is not None:
+                        worker.wait(timeout=5)
+                    # The orphan is still running, and a separate host script is
+                    # excluded by both locks even though the worker is gone.
+                    os.kill(container_pid, 0)
+                    os.kill(executor_pid, 0)
+                    for lock in [self.lock, workflow_lock]:
+                        attempt = subprocess.run([sys.executable, '-c', contender, str(lock)],
+                                                 capture_output=True, timeout=5)
+                        self.assertNotEqual(attempt.returncode, 0)
+                        self.assertIn(b'BlockingIOError', attempt.stderr)
+                    (self.root / 'release').touch()
+                    if death is None:
+                        output, errors = worker.communicate(timeout=5)
+                        self.assertEqual(worker.returncode, 0, errors)
+                        self.assertEqual(json.loads(output)['status'], 'passed')
+                    def cleaned():
+                        with self.state.db() as db:
+                            return not db.execute('SELECT 1 FROM job_cleanup').fetchone()
+                    self.wait_for(cleaned)
+                    self.assertFalse((self.root / 'running').exists())
+                    for lock in [self.lock, workflow_lock]:
+                        self.wait_for(lambda: subprocess.run(
+                            [sys.executable, '-c', contender, str(lock)],
+                            capture_output=True, timeout=5).returncode == 0)
+                    self.assertEqual(self.events()[-1]['event'], 'finished')
+                finally:
+                    for pid in [worker.pid, executor_pid, container_pid]:
+                        if pid is not None:
+                            try:
+                                os.kill(pid, signal.SIGKILL)
+                            except ProcessLookupError:
+                                pass
+                    worker.communicate(timeout=5)
 
     def test_exit_mapping_and_timeout_cleanup(self):
         for code, expected in [(0, 'passed'), (10, 'skipped'), (11, 'retry'), (1, 'failed')]:
@@ -176,7 +301,7 @@ class LocalJobTests(unittest.TestCase):
             db.execute("UPDATE jobs SET status='queued' WHERE id=?", (self.identity,))
         self.state.tick = lambda: None
         remote = Mock()
-        real = execute_local_job
+        real = _execute_local_job
         with patch('runsub_client.local_jobs.execute_local_job', side_effect=lambda c, s, j, i: real(c, s, j, i, run=self.docker)):
             self.assertTrue(work_once(self.config, self.state, executor=remote))
         remote.assert_not_called()
@@ -227,7 +352,7 @@ class LocalJobTests(unittest.TestCase):
             db.execute("UPDATE jobs SET status='queued' WHERE id=?", (self.identity,))
         self.state.tick = lambda: None
         self.code = 11
-        real = execute_local_job
+        real = _execute_local_job
         with patch('runsub_client.local_jobs.execute_local_job', side_effect=lambda c, s, j, i: real(c, s, j, i, run=self.docker)):
             work_once(self.config, self.state)
         with self.state.db() as db:
@@ -385,7 +510,7 @@ class LocalJobTests(unittest.TestCase):
         def contender(args, **kwargs):
             if args[1] == 'run':
                 second = Mock()
-                result = execute_local_job(self.config, self.state, self.job, 'worker', run=second)
+                result = _execute_local_job(self.config, self.state, self.job, 'worker', run=second)
                 self.assertEqual(result['status'], 'skipped')
                 self.assertEqual(result['exitCode'], 10)
                 second.assert_not_called()
