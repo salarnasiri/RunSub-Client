@@ -61,6 +61,37 @@ class InstallTests(unittest.TestCase):
             self.assertIn(mount,stack['services']['worker']['volumes'])
             self.assertIn(str(repo)+':/project:ro',stack['services']['worker']['volumes'])
 
+    def test_job_paths_are_remapped_together(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / 'installation'
+            repo = Path(tmp) / 'repository'
+            repo.mkdir()
+            secret = repo / 'worker.env'
+            secret.write_text('PROVIDER_KEY=example-value\n')
+            secret.chmod(0o600)
+            lock = repo / 'worker.lock'
+            lock.touch()
+            service = {'name': 'worker', 'profile': 'job', 'image': IMAGE,
+                       'command': ['worker-once'], 'network': 'internal', 'timeout': 60,
+                       'lock_file': str(lock), 'env_files': [str(secret), 'relative.env'],
+                       'volumes': [{'type': 'bind', 'src': str(repo), 'dst': '/workspace'}]}
+            services = Path(tmp) / 'services.json'
+            services.write_text(json.dumps({'services': [service]}))
+            args = self._install_args(repo, root, '--standalone', '--services', str(services))
+            with patch.object(sys, 'argv', args), patch.object(installer, 'preflight'), \
+                    patch.object(installer, 'run'), \
+                    patch.object(installer.subprocess, 'check_output', return_value='sha256:' + 'c' * 64), \
+                    patch.object(installer.subprocess, 'Popen', return_value=Archive()):
+                installer.main()
+            definitions = json.loads((root / 'services.json').read_text())
+            self.assertEqual(definitions['project_root'], '/project')
+            job = definitions['services'][0]
+            self.assertEqual(job['lock_file'], '/project/worker.lock')
+            self.assertEqual(job['env_files'], ['/project/worker.env', 'relative.env'])
+            self.assertEqual(job['volumes'][0]['src'], '/project')
+            from runsub_client.profiles import validate_services
+            validate_services(definitions)
+
     def test_standalone_omits_sync_and_secrets(self):
         with tempfile.TemporaryDirectory() as tmp:
             root=Path(tmp)/'installation';repo=Path(tmp)/'repository';repo.mkdir()

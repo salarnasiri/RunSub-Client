@@ -294,7 +294,7 @@ class Supervisor:
 
     def owned_side_agents(self):
         """Local positive allowlist: services.json ``owned: true`` (never web/db/nginx)."""
-        return {service['name'] for service in self.services if service.get('owned')}
+        return {service['name'] for service in self.services if service.get('owned') and service.get('profile') != 'job'}
 
     def require_owned_side_agent(self,name):
         """Raise before any Docker mutate when the target is not a local side agent."""

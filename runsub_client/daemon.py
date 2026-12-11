@@ -22,6 +22,20 @@ def work_once(config, state, executor=execute):
     final = 'passed'
     for index in range(job['step'], len(steps)):
         step = steps[index]
+        if step['kind'] == 'job':
+            from .local_jobs import execute_local_job
+            if job['cloud_id'] or not job['workflow_id'] or job['workflow_id'].startswith(('cloud/', 'repo/')):
+                state.finish(job['id'], 'failed', {}, 'configuration')
+                return True
+            result = execute_local_job(config, state, job, step['job'])
+            if result['status'] == 'retry':
+                state.retry_job(job['id'])
+                return True
+            if result['status'] not in {'passed', 'skipped'}:
+                state.finish(job['id'], 'failed', {'durationMs': result['durationMs']}, 'configuration' if result['exitCode'] is None else 'container_failed')
+                return True
+            state.checkpoint(job['id'], index + 1)
+            continue
         identity = str(uuid.uuid5(uuid.UUID(job['id']), str(index)))
         envelope = {'taskId': identity, 'projectId': state.project_id, 'kind': step['kind'],
                     'operation': 'repository_audit' if step['kind'] == 'maintenance' else 'content_brief',
@@ -184,6 +198,7 @@ def main(argv=None):
     enqueue = commands.add_parser('run')
     enqueue.add_argument('workflow')
     commands.add_parser('status')
+    commands.add_parser('jobs', help='List locally approved one-shot job ids')
     manifest = commands.add_parser('manifest')
     manifest_cmds = manifest.add_subparsers(dest='manifest_command', required=True)
     check = manifest_cmds.add_parser('check')
@@ -295,6 +310,13 @@ def main(argv=None):
         parser.error('--config is required')
     config = json.loads(Path(args.config).read_text())
     state = State(config['state_db'], config['project_id'])
+    if args.command == 'jobs':
+        from .profiles import controller_services, validate_services
+        host = json.loads(Path(config['service_config']).read_text())
+        from .manifest_apply import project_root_from_config
+        host = controller_services({**host, 'project_id': state.project_id}, project_root_from_config(config))
+        print(json.dumps([entry['name'] for entry in validate_services(host) if entry['profile'] == 'job']))
+        return
     if args.command == 'workflow':
         state.configure(args.id, json.loads(sys.stdin.read() if args.definition == '-' else Path(args.definition).read_text()))
         return
@@ -399,11 +421,14 @@ def main(argv=None):
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         if args.command == 'worker':
             wait_for_engine()
+            from .local_jobs import recover_job_guardians, recover_local_jobs
+            recover_job_guardians(state.project_id)
             containers = engine_job_containers(state.project_id)
             if any(not re.fullmatch(r'[a-f0-9]{12,64}', identity) for identity in containers):
                 raise ValueError('Unexpected container identity')
             if containers:
                 subprocess.run(['docker', 'rm', '--force', *containers], check=True, timeout=30)
+            recover_local_jobs(state)
             state.recover()
             while True:
                 try:
@@ -434,6 +459,13 @@ def main(argv=None):
                     telemetry.post(control, 'deploy', deploy)
             except Exception:
                 pass  # Network failure cannot stop the independent worker.
+            try:
+                from .local_jobs import job_report
+                jobs = job_report(state)
+                if jobs['jobs']:
+                    telemetry.post(control, 'jobs', jobs)
+            except Exception:
+                pass  # Older control planes can omit the optional jobs endpoint.
             try:
                 # The worker owns yaml reconcile (sync has no /project mount); sync only reports.
                 from .manifest_apply import report_payload

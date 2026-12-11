@@ -934,3 +934,14 @@ Findings severities: `blocker` (reserved, none in v1), `warning`, `note`. Warnin
   "validate": "runsub-client manifest check --repo . [--services services.json]  # exit 0"
 }
 ```
+
+## 20. Host-only one-shot jobs
+
+The local CLI can configure operator-approved `job` workflow steps as described
+in [Operator-approved local jobs](local-jobs.md). This does not extend v1 YAML:
+`steps[]` still references agents only. YAML may list a job's service id under
+`services[]` for display and alignment, but cannot select its execution or pass
+commands, images, mounts, env files, timeouts or lock settings. Those remain in
+host `services.json`. Remote plans and website overrides cannot define a job
+workflow. Existing schedules remain display-only for external workers until an
+operator separately creates and enables a local job schedule.

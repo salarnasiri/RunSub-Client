@@ -396,3 +396,12 @@ scripts and application behavior must not be changed automatically by this runti
 The executor still accepts a legacy `hosted_content` environment type for older plan
 compatibility. It is deprecated: new installations use `client` only. There is no
 hosted agent pool in this runtime.
+
+## Operator-approved one-shot jobs
+
+Local workflows can start a named `job` profile declared in host `services.json`,
+with fixed argv, digest, mounts, private env files, shared lock and bounded runtime.
+Remote plans and repository YAML cannot select or parameterise these steps.
+See [the local job design and CLI guide](docs/local-jobs.md) for approval fields,
+exit-code mapping, weekly retry windows, audit and the optional metadata receiver.
+No existing installation or live schedule is enabled automatically.
