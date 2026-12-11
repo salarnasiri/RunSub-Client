@@ -421,12 +421,13 @@ def main(argv=None):
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         if args.command == 'worker':
             wait_for_engine()
+            from .local_jobs import recover_job_guardians, recover_local_jobs
+            recover_job_guardians(state.project_id)
             containers = engine_job_containers(state.project_id)
             if any(not re.fullmatch(r'[a-f0-9]{12,64}', identity) for identity in containers):
                 raise ValueError('Unexpected container identity')
             if containers:
                 subprocess.run(['docker', 'rm', '--force', *containers], check=True, timeout=30)
-            from .local_jobs import recover_local_jobs
             recover_local_jobs(state)
             state.recover()
             while True:

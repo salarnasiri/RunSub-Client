@@ -1,11 +1,14 @@
 """Local-only one-shot jobs. No remote input is accepted by this module."""
 import fcntl
 import hashlib
+import io
 import json
 import os
+import re
 import stat
 import subprocess
 import sys
+import tarfile
 import time
 from pathlib import Path
 
@@ -48,12 +51,7 @@ def recover_local_jobs(state):
 
 
 def execute_local_job(config, state, job, job_id):
-    """Run the complete lock/container lifecycle independently of the worker.
-
-    The child starts a new session so worker termination (including a signal to
-    its process group) cannot release exclusion while detached work continues.
-    Only the child owns the locks and it releases them after confirmed cleanup.
-    """
+    """Keep controller IPC separate; engine guardians own workload exclusion."""
     payload = json.dumps({'config': config, 'state_path': state.path,
                           'project_id': state.project_id, 'job': dict(job), 'job_id': job_id})
     with subprocess.Popen([sys.executable, '-m', 'runsub_client.local_jobs'],
@@ -65,7 +63,90 @@ def execute_local_job(config, state, job, job_id):
     return json.loads(output)
 
 
-def _execute_local_job(config, state, job, job_id, run=subprocess.run, clock=time.monotonic):
+def _wait_guardian(name, docker):
+    """Never remove a running lock owner, including during worker recovery."""
+    while True:
+        try:
+            inspected = docker(['docker', 'inspect', '--format', '{{.State.Status}}', name])
+            if inspected.returncode == 0:
+                status = inspected.stdout.strip()
+                if status in (b'created', b'exited', b'dead'):
+                    return
+                docker(['docker', 'wait', name])
+            else:
+                remaining = docker(['docker', 'ps', '--all', '--quiet', '--filter', 'name=^/' + name + '$'])
+                if remaining.returncode == 0 and not remaining.stdout.strip():
+                    return
+        except (OSError, subprocess.SubprocessError):
+            pass
+        time.sleep(1)
+
+
+def recover_job_guardians(project_id):
+    def docker(args):
+        return subprocess.run(args, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                              timeout=30, check=False)
+    listed = docker(['docker', 'ps', '--all', '--quiet', '--filter', 'label=runsub.project=' + project_id,
+                     '--filter', 'label=runsub.workload=job-guardian'])
+    listed.check_returncode()
+    for identity in listed.stdout.decode().split():
+        if not re.fullmatch(r'[a-f0-9]{12,64}', identity):
+            raise ValueError('Unexpected guardian identity')
+        _wait_guardian(identity, docker)
+        docker(['docker', 'rm', identity]).check_returncode()
+
+
+def _engine_job(config, state, job, service, args, values, lock_path, run, environment):
+    """Put lock ownership outside the worker's PID namespace before starting work.
+
+    The installed reference-agent image supplies Python. The engine supplies its
+    Docker CLI. Neither the controller image nor its private state needs to be
+    installed on the engine. Secrets travel in a private stdin tar, not argv.
+    """
+    image = config.get('image', '')
+    if not (re.fullmatch(r'sha256:[a-f0-9]{64}', image) or profiles.DIGEST.fullmatch(image)):
+        raise ValueError('Pinned reference-agent image required')
+    name = 'runsub-' + state.project_id + '-job-guardian-' + job['id']
+    payload = json.dumps({'args': args, 'environment': values, 'name': args[args.index('--name') + 1],
+                          'workflow': hashlib.sha256(job['workflow_id'].encode()).hexdigest(),
+                          'script_lock': service.get('lock_mode', 'runner') == 'script',
+                          'timeout': service['timeout']}).encode()
+    archive = io.BytesIO()
+    with tarfile.open(fileobj=archive, mode='w') as tar:
+        info = tarfile.TarInfo('runsub-request.json')
+        info.size, info.mode = len(payload), 0o600
+        tar.addfile(info, io.BytesIO(payload))
+
+    def docker(argv, **kwargs):
+        return run(argv, env={key: value for key, value in environment.items() if key in CLIENT_ENV},
+                   stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=30, check=False, **kwargs)
+
+    create = ['docker', 'create', '--pull=never', '--name', name, '--restart=no',
+              '--label', 'runsub.project=' + state.project_id, '--label', 'runsub.workload=job-guardian',
+              '--network=host', '--user=0:0', '--cap-drop=ALL', '--security-opt=no-new-privileges',
+              '--memory=128m', '--cpus=0.25', '--pids-limit=32',
+              '--mount', 'type=bind,src=' + str(lock_path) + ',dst=/runsub-job.lock,readonly',
+              '--mount', 'type=bind,src=/usr/local/bin/docker,dst=/runsub-docker,readonly',
+              '--mount', 'type=volume,src=runsub-' + state.project_id + '-job-locks,dst=/runsub-locks',
+              '--entrypoint=python', image, '-B', '-c',
+              Path(__file__).with_name('job_guardian.py').read_text()]
+    try:
+        docker(create).check_returncode()
+        docker(['docker', 'cp', '-', name + ':/'], input=archive.getvalue()).check_returncode()
+        docker(['docker', 'start', name]).check_returncode()
+        _wait_guardian(name, docker)
+        logged = docker(['docker', 'logs', name])
+        logged.check_returncode()
+        return json.loads(logged.stdout)
+    finally:
+        # A timed-out start may already have launched the guardian. Let it finish
+        # its own removal protocol before any worker-side cleanup can proceed.
+        _wait_guardian(name, docker)
+        docker(['docker', 'rm', name])
+
+
+def _execute_local_job(config, state, job, job_id, run=subprocess.run, clock=time.monotonic,
+                       engine_guardian=False):
     start = time.time()
     measured = clock()
     result = {'status': 'refused', 'durationMs': 0, 'exitCode': None}
@@ -121,7 +202,7 @@ def _execute_local_job(config, state, job, job_id, run=subprocess.run, clock=tim
         workflow_fd = os.open(workflow_lock, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
         locks.append(workflow_fd)
         try:
-            for fd in locks:
+            for fd in locks[1:] if engine_guardian else locks:
                 fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             result.update(status='skipped', exitCode=10)
@@ -141,7 +222,7 @@ def _execute_local_job(config, state, job, job_id, run=subprocess.run, clock=tim
         args[args.index('--name') + 1] = name
         # The label enables the existing startup cleanup after an interrupted worker.
         args[2:2] = ['--label', 'runsub.workload=job']
-        if service.get('lock_mode', 'runner') == 'script':
+        if not engine_guardian and service.get('lock_mode', 'runner') == 'script':
             # Existing flock scripts acquire this same inode themselves. Workflow lock stays held.
             fcntl.flock(shared, fcntl.LOCK_UN)
         result['status'] = 'running'
@@ -150,18 +231,21 @@ def _execute_local_job(config, state, job, job_id, run=subprocess.run, clock=tim
             db.execute('INSERT INTO job_audit_pending VALUES(?,?)', (name, json.dumps(identity)))
         created = True  # Include ambiguous Docker response loss in cleanup.
         audit('started')
-        launched = docker(args)
-        if launched.returncode:
-            result.update(status='failed', exitCode=125)
+        if engine_guardian:
+            result.update(_engine_job(config, state, job, service, args, values, lock_path, run, environment))
         else:
-            try:
-                waited = docker(['docker', 'wait', name], timeout=service['timeout'])
-                code = int(waited.stdout.strip()) if waited.returncode == 0 else 125
-                if not 0 <= code <= 255:
-                    code = 125
-                result.update(status={0: 'passed', 10: 'skipped', 11: 'retry'}.get(code, 'failed'), exitCode=code)
-            except subprocess.TimeoutExpired:
-                result.update(status='timeout', exitCode=137)
+            launched = docker(args)
+            if launched.returncode:
+                result.update(status='failed', exitCode=125)
+            else:
+                try:
+                    waited = docker(['docker', 'wait', name], timeout=service['timeout'])
+                    code = int(waited.stdout.strip()) if waited.returncode == 0 else 125
+                    if not 0 <= code <= 255:
+                        code = 125
+                    result.update(status={0: 'passed', 10: 'skipped', 11: 'retry'}.get(code, 'failed'), exitCode=code)
+                except subprocess.TimeoutExpired:
+                    result.update(status='timeout', exitCode=137)
     except subprocess.TimeoutExpired:
         result.update(status='timeout', exitCode=137)
     except (ValueError, KeyError, TypeError, OSError, subprocess.SubprocessError):
@@ -204,7 +288,7 @@ if __name__ == '__main__':
 
     request = json.load(sys.stdin)
     result = _execute_local_job(request['config'], State(request['state_path'], request['project_id']),
-                                request['job'], request['job_id'])
+                                request['job'], request['job_id'], engine_guardian=True)
     try:
         os.write(sys.stdout.fileno(), json.dumps(result).encode())
     except BrokenPipeError:

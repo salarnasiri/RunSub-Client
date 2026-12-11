@@ -86,10 +86,24 @@ The shared operator lock is opened nonblocking, without creation or truncation. 
 symlinked or non-regular lock refuses execution. The operator must keep its inode
 stable; never delete or replace a lock used by a running worker.
 
-The complete job lifecycle runs in a separate process and session. That process
-owns the locks, waits for the container, confirms removal and writes the final
-audit, even if the scheduling worker exits, crashes or receives SIGTERM or
-SIGKILL. Worker process group signals do not reach the job executor.
+The lock and container lifecycle runs in a guardian container on the separate
+project engine. It uses Python from the installed digest-pinned reference-agent
+image and the engine's Docker CLI, with no image pulls or installation changes.
+The guardian binds the existing shared lock read-only and holds a per-workflow
+flock in the project-scoped `runsub-<project>-job-locks` engine volume. It starts
+the workload only after acquiring the locks, waits for it and confirms removal
+before releasing them. Worker exit, process group signals and worker container
+PID namespace teardown cannot kill this lock owner. The controller's separate
+executor process retains the durable audit and result handling when it survives.
+
+The guardian is trusted controller infrastructure: it has engine network access
+and receives only locally validated workload arguments and environment through
+a private file copied over stdin. It removes that file before launching work.
+It receives no control token or controller state mount. Workloads retain their
+existing restricted mounts, networks and capabilities. Guardian containers have
+no restart policy; their completed containers are removed by the controller.
+On worker restart, recovery waits for existing guardians to confirm workload
+removal before removing them or recovering interrupted audit records.
 
 In `runner` mode RunSub holds this lock until container cleanup, excluding host
 scripts that flock the same file. The job command must not acquire it again.
@@ -113,7 +127,7 @@ The timeout bounds Docker wait. Docker start and cleanup each have a separate
 30 second bound. Cleanup is attempted even after an ambiguous start response.
 Cleanup failure records failure and blocks further starts of that workflow
 until removal is confirmed. Failed or ambiguous removal is retried while the
-job executor retains the workflow lock and, in runner mode, the shared script lock.
+engine guardian retains the workflow lock and, in runner mode, the shared script lock.
 Other work waits for cleanup. Containers carry the existing job workload label
 so worker startup can clean up interrupted containers before marking runs
 interrupted. A restart does not replay interrupted work automatically.

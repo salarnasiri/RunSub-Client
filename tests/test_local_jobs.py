@@ -14,12 +14,25 @@ from datetime import datetime, timezone
 from pathlib import Path
 from unittest.mock import Mock, patch
 
-from runsub_client import profiles
+from runsub_client import job_guardian, profiles
 from runsub_client.daemon import work_once, main
 from runsub_client.executor import Control, validate_job
 from runsub_client.local_jobs import _execute_local_job, job_report
 from runsub_client.state import State
 from runsub_client.supervisor import Supervisor
+
+FAKE_DOCKER = r"""
+import base64, json, socket, sys
+from pathlib import Path
+request = {'args': sys.argv[1:], 'input': base64.b64encode(
+    sys.stdin.buffer.read() if sys.argv[1] == 'cp' else b'').decode()}
+with socket.socket(socket.AF_UNIX) as connection:
+    connection.connect(str(Path(__file__).parent / 'engine.sock'))
+    connection.sendall(json.dumps(request).encode() + b'\n')
+    response = json.loads(connection.makefile('rb').readline())
+sys.stdout.buffer.write(base64.b64decode(response['output']))
+raise SystemExit(response['code'])
+"""
 
 P = '11111111-1111-4111-8111-111111111111'
 
@@ -124,104 +137,180 @@ class LocalJobTests(unittest.TestCase):
         self.assertEqual(self.events()[-1]['event'], 'refused-configuration')
         self.assertFalse(stat.S_ISREG(self.lock.stat().st_mode))
 
-    def test_worker_death_preserves_exclusion_while_detached_job_runs(self):
-        # Fake only the engine: use real processes, locks and worker/executor IPC.
-        # No real Docker daemon or running container is accessed by this test.
+    def guardian_execute(self, script=False, sleep=lambda _: None):
+        original_open = os.open
+
+        def opened(path, flags, mode=0o777):
+            path = self.lock if path == '/runsub-job.lock' else self.root / 'guardian-workflow.lock'
+            return original_open(path, flags, mode)
+
+        request = {'args': ['docker', 'run'], 'name': 'example-job', 'workflow': 'weekly',
+                   'script_lock': script, 'timeout': 60, 'environment': {'PROVIDER_KEY': 'private-value'}}
+        with patch('runsub_client.job_guardian.os.open', side_effect=opened):
+            return job_guardian.execute(request, run=self.docker, sleep=sleep)
+
+    def test_guardian_holds_runner_and_workflow_locks_and_hands_off_script_lock(self):
+        for script in [False, True]:
+            def check_lock(args, **kwargs):
+                self.assertEqual(kwargs['env']['DOCKER_HOST'], 'tcp://127.0.0.1:2375')
+                self.assertEqual(kwargs['env']['PROVIDER_KEY'], 'private-value')
+                self.assertNotIn('private-value', str(args))
+                if args[1] in ['run', 'wait', 'rm']:
+                    for path in [self.lock, self.root / 'guardian-workflow.lock']:
+                        with path.open('r') as other:
+                            if script and path == self.lock:
+                                fcntl.flock(other, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                            else:
+                                with self.assertRaises(BlockingIOError):
+                                    fcntl.flock(other, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                return self.response(args, **kwargs)
+            self.docker.side_effect = check_lock
+            self.assertEqual(self.guardian_execute(script)['status'], 'passed')
+
+    def test_guardian_contention_exit_mapping_and_ambiguous_timeout_cleanup(self):
+        with self.lock.open('r') as held:
+            fcntl.flock(held, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            self.assertEqual(self.guardian_execute()['exitCode'], 10)
+        self.docker.assert_not_called()
+        for self.code, status in [(0, 'passed'), (10, 'skipped'), (11, 'retry'), (1, 'failed')]:
+            self.assertEqual(self.guardian_execute()['status'], status)
+        for failure in ['run', 'wait']:
+            removals = 0
+
+            def timeout(args, **kwargs):
+                nonlocal removals
+                if args[1] == failure:
+                    raise subprocess.TimeoutExpired(args, 30)
+                if args[1] == 'rm':
+                    removals += 1
+                    if removals == 1:
+                        raise subprocess.TimeoutExpired(args, 30)
+                return self.response(args, **kwargs)
+
+            def excluded(_):
+                for path in [self.lock, self.root / 'guardian-workflow.lock']:
+                    with path.open('r') as other:
+                        with self.assertRaises(BlockingIOError):
+                            fcntl.flock(other, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+            self.docker.side_effect = timeout
+            self.assertEqual(self.guardian_execute(sleep=excluded)['status'], 'failed')
+            self.assertEqual(removals, 2)
+
+    def start_fake_engine(self):
+        engine = self.root / 'engine.py'
+        engine.write_text((Path(__file__).parent / 'helpers' / 'local_job_engine.py').read_text())
         docker = self.root / 'docker'
-        docker.write_text('#!' + sys.executable + '\n' + textwrap.dedent(r"""
-            import os, signal, subprocess, sys, time
-            from pathlib import Path
-            root = Path(__file__).parent
-            running, ready, release = [root / p for p in ('running', 'ready', 'release')]
-            command = sys.argv[1]
-            if command == 'run':
-                child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(120)'],
-                                         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                                         stderr=subprocess.DEVNULL, start_new_session=True)
-                running.write_text(str(child.pid))
-            elif command == 'wait':
-                ready.write_text(str(os.getppid()))
-                while not release.exists():
-                    time.sleep(0.02)
-                print(0)
-            elif command == 'rm':
-                if running.exists():
-                    os.kill(int(running.read_text()), signal.SIGTERM)
-                    running.unlink()
-            elif command == 'ps' and running.exists():
-                print('fake-container')
-        """))
+        docker.write_text('#!' + sys.executable + '\n' + textwrap.dedent(FAKE_DOCKER))
         docker.chmod(0o700)
-        worker_code = textwrap.dedent("""
-            import json, os, sys, threading, time
-            from pathlib import Path
-            from runsub_client.local_jobs import execute_local_job
-            from runsub_client.state import State
-            request = json.loads(sys.argv[1])
-            def crash():
-                while not Path(request['crash']).exists():
-                    time.sleep(0.02)
-                os._exit(7)
-            threading.Thread(target=crash, daemon=True).start()
-            print(json.dumps(execute_local_job(request['config'],
-                State(request['state_path'], request['project_id']), request['job'], 'worker')))
-        """)
+        self.config['image'] = 'sha256:' + 'b' * 64
+        server = subprocess.Popen([sys.executable, str(engine)], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        self.addCleanup(lambda: server.communicate(timeout=5))
+        self.addCleanup(server.kill)
+        self.wait_for((self.root / 'engine.sock').exists)
+
+    def test_engine_guardian_completes_normal_worker_result_and_audit(self):
+        from runsub_client.local_jobs import execute_local_job
+        self.start_fake_engine()
+        (self.root / 'release').touch()
+        (self.root / 'allow-removal').touch()
+        with patch.dict(os.environ, {'PATH': str(self.root) + os.pathsep + os.environ['PATH']}):
+            result = execute_local_job(self.config, self.state, self.job, 'worker')
+        self.assertEqual(result['status'], 'passed')
+        self.assertEqual(result['exitCode'], 0)
+        self.assertEqual([event['event'] for event in self.events()], ['started', 'finished'])
+        self.assertFalse((self.root / 'running').exists())
+        with self.state.db() as db:
+            self.assertIsNone(db.execute('SELECT 1 FROM job_cleanup').fetchone())
+
+    def test_worker_namespace_death_preserves_engine_locks_until_removal(self):
+        # The fake engine is outside the worker process tree. Killing every
+        # process in that tree models PID 1 exit, including its setsid executor.
+        # Use real guardian processes and flocks, without accessing Docker.
+        self.start_fake_engine()
+        code = ("import json,sys; from runsub_client.local_jobs import execute_local_job; "
+                "from runsub_client.state import State; r=json.loads(sys.argv[1]); "
+                "print(json.dumps(execute_local_job(r['config'], "
+                "State(r['state_path'], r['project_id']), r['job'], 'worker')))")
+        payload = json.dumps({'config': self.config, 'state_path': self.state.path,
+                              'project_id': P, 'job': dict(self.job)})
+        worker = subprocess.Popen([sys.executable, '-c', code, payload],
+                                  env={**os.environ, 'PATH': str(self.root) + os.pathsep + os.environ['PATH']},
+                                  stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         contender = ("import fcntl,sys; f=open(sys.argv[1]); "
                      "fcntl.flock(f,fcntl.LOCK_EX|fcntl.LOCK_NB)")
-        workflow_lock = self.state.path + '.job-' + hashlib.sha256(b'weekly').hexdigest() + '.lock'
-        for death in [signal.SIGTERM, signal.SIGKILL, 'crash', None]:
-            with self.subTest(death=death):
-                for name in ['ready', 'release', 'crash']:
-                    (self.root / name).unlink(missing_ok=True)
-                payload = json.dumps({'config': self.config, 'state_path': self.state.path,
-                                      'project_id': P, 'job': dict(self.job),
-                                      'crash': str(self.root / 'crash')})
-                worker = subprocess.Popen([sys.executable, '-c', worker_code, payload],
-                                          env={**os.environ, 'PATH': str(self.root) + os.pathsep + os.environ['PATH']},
-                                          stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True)
-                executor_pid = container_pid = None
+        workflow_lock = self.root / 'engine-locks' / hashlib.sha256(b'weekly').hexdigest()
+        recovery = None
+        guardian = None
+        try:
+            self.wait_for((self.root / 'ready').exists)
+            guardian = int((self.root / 'guardian.pid').read_text())
+            # Snapshot the namespace membership while the worker is alive.
+            pairs = [tuple(map(int, line.split())) for line in subprocess.check_output(
+                ['ps', '-eo', 'pid=,ppid='], text=True).splitlines()]
+            members = {worker.pid}
+            while True:
+                children = {pid for pid, parent in pairs if parent in members}
+                if children <= members:
+                    break
+                members |= children
+            self.assertGreater(len(members), 1)  # Includes the detached executor.
+            self.assertNotIn(guardian, members)
+            for pid in members:
                 try:
-                    self.wait_for((self.root / 'ready').exists)
-                    executor_pid = int((self.root / 'ready').read_text())
-                    container_pid = int((self.root / 'running').read_text())
-                    if death == 'crash':
-                        (self.root / 'crash').touch()
-                    elif death is not None:
-                        os.killpg(worker.pid, death)
-                    if death is not None:
-                        worker.wait(timeout=5)
-                    # The orphan is still running, and a separate host script is
-                    # excluded by both locks even though the worker is gone.
-                    os.kill(container_pid, 0)
-                    os.kill(executor_pid, 0)
-                    for lock in [self.lock, workflow_lock]:
-                        attempt = subprocess.run([sys.executable, '-c', contender, str(lock)],
-                                                 capture_output=True, timeout=5)
-                        self.assertNotEqual(attempt.returncode, 0)
-                        self.assertIn(b'BlockingIOError', attempt.stderr)
+                    os.kill(pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+            worker.communicate(timeout=5)
+            os.kill(guardian, 0)
+            self.assertTrue((self.root / 'running').exists())
+            os.kill(int((self.root / 'running').read_text()), 0)
+            recovery = subprocess.Popen([sys.executable, '-c',
+                'from runsub_client.local_jobs import recover_job_guardians; recover_job_guardians("' + P + '")'],
+                env={**os.environ, 'PATH': str(self.root) + os.pathsep + os.environ['PATH']},
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            self.wait_for((self.root / 'recovery-waiting').exists)
+            for stage in ['running', 'removal-ambiguous']:
+                if stage == 'removal-ambiguous':
                     (self.root / 'release').touch()
-                    if death is None:
-                        output, errors = worker.communicate(timeout=5)
-                        self.assertEqual(worker.returncode, 0, errors)
-                        self.assertEqual(json.loads(output)['status'], 'passed')
-                    def cleaned():
-                        with self.state.db() as db:
-                            return not db.execute('SELECT 1 FROM job_cleanup').fetchone()
-                    self.wait_for(cleaned)
-                    self.assertFalse((self.root / 'running').exists())
-                    for lock in [self.lock, workflow_lock]:
-                        self.wait_for(lambda: subprocess.run(
-                            [sys.executable, '-c', contender, str(lock)],
-                            capture_output=True, timeout=5).returncode == 0)
-                    self.assertEqual(self.events()[-1]['event'], 'finished')
-                finally:
-                    for pid in [worker.pid, executor_pid, container_pid]:
-                        if pid is not None:
-                            try:
-                                os.kill(pid, signal.SIGKILL)
-                            except ProcessLookupError:
-                                pass
-                    worker.communicate(timeout=5)
+                    self.wait_for((self.root / 'removal-attempted').exists)
+                for lock in [self.lock, workflow_lock]:
+                    attempt = subprocess.run([sys.executable, '-c', contender, str(lock)],
+                                             capture_output=True, timeout=5)
+                    self.assertNotEqual(attempt.returncode, 0)
+                    self.assertIn(b'BlockingIOError', attempt.stderr)
+                self.assertIsNone(recovery.poll())
+            (self.root / 'allow-removal').touch()
+            self.wait_for(lambda: not (self.root / 'running').exists())
+            for lock in [self.lock, workflow_lock]:
+                self.wait_for(lambda: subprocess.run([sys.executable, '-c', contender, str(lock)],
+                                                     capture_output=True, timeout=5).returncode == 0)
+            _, errors = recovery.communicate(timeout=5)
+            self.assertEqual(recovery.returncode, 0, errors)
+            from runsub_client.local_jobs import recover_local_jobs
+            recover_local_jobs(self.state)
+            self.assertEqual(self.events()[-1]['event'], 'recovered')
+            self.assertEqual(job_report(self.state)['jobs'][0]['status'], 'failed')
+        finally:
+            if worker.poll() is None:
+                worker.kill()
+            worker.communicate(timeout=5)
+            (self.root / 'release').touch()
+            (self.root / 'allow-removal').touch()
+            if recovery is not None:
+                if recovery.poll() is None:
+                    recovery.kill()
+                recovery.communicate(timeout=5)
+            if guardian is not None:
+                try:
+                    os.kill(guardian, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+            if (self.root / 'running').exists():
+                try:
+                    os.kill(int((self.root / 'running').read_text()), signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
 
     def test_exit_mapping_and_timeout_cleanup(self):
         for code, expected in [(0, 'passed'), (10, 'skipped'), (11, 'retry'), (1, 'failed')]:
@@ -446,7 +535,8 @@ class LocalJobTests(unittest.TestCase):
             with reopened.db() as db:
                 self.assertEqual(db.execute('SELECT count(*) FROM job_cleanup').fetchone()[0], 1)
             self.assertEqual(len(self.events()), 1)
-        with patch('runsub_client.daemon.wait_for_engine'), \
+        with patch('runsub_client.local_jobs.recover_job_guardians'), \
+                patch('runsub_client.daemon.wait_for_engine'), \
                 patch('runsub_client.daemon.engine_job_containers', return_value=['a' * 12]), \
                 patch('runsub_client.daemon.subprocess.run', side_effect=subprocess.CalledProcessError(1, 'docker')):
             with self.assertRaises(subprocess.CalledProcessError):
@@ -462,7 +552,8 @@ class LocalJobTests(unittest.TestCase):
         with reopened.db() as db:
             self.assertEqual(db.execute('SELECT count(*) FROM job_cleanup').fetchone()[0], 1)
             self.assertEqual(db.execute('SELECT count(*) FROM job_audit_pending').fetchone()[0], 1)
-        with patch('runsub_client.daemon.wait_for_engine'), \
+        with patch('runsub_client.local_jobs.recover_job_guardians'), \
+                patch('runsub_client.daemon.wait_for_engine'), \
                 patch('runsub_client.daemon.engine_job_containers', return_value=['a' * 12]), \
                 patch('runsub_client.daemon.subprocess.run', side_effect=removed), \
                 patch('runsub_client.daemon.reconcile_yaml'), \
