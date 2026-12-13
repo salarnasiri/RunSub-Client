@@ -1,7 +1,7 @@
 """Y2 read-only manifest CLI helpers: check / show / service alignment.
 
 Wraps `project_config` (zero-dep loader). Never applies SQLite state and never
-touches images/commands — those stay in host `services.json`.
+touches images/commands - those stay in host `services.json`.
 """
 from __future__ import annotations
 

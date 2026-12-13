@@ -1,8 +1,8 @@
-# EXAMPLE ONLY — not loaded by install.sh or the runtime.
+# EXAMPLE ONLY - not loaded by install.sh or the runtime.
 # Copy to runsub.yaml in your own application repository and edit.
 # See docs/runsub-yaml.md and the product contract (runsub.yaml + runsub.d/).
 #
-# Fictional marketing-site project. Neutral names only — not a private inventory.
+# Fictional marketing-site project. Neutral names only - not a private inventory.
 
 version: 1
 
@@ -14,7 +14,7 @@ project:
     Replace this file with a real runsub.yaml in your app repo after git-connect.
 
 agents:
-  # Short inline prompt (≤ ~10 lines) — OK in yaml.
+  # Short inline prompt (≤ ~10 lines) - OK in yaml.
   # maintenance prompts are display-only in v1 (not sent as job topics).
   - id: repo-audit
     kind: maintenance

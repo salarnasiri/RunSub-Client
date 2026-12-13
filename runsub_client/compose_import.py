@@ -68,7 +68,7 @@ def gap_report(compose: dict, digests: dict[str, str] | None = None) -> dict:
         if not isinstance(image, str):
             findings.append({'service': name, 'severity': 'blocker', 'message': 'image must be a string'})
             continue
-        # Do not interpolate env into the report — only note when the image looks like a reference.
+        # Do not interpolate env into the report - only note when the image looks like a reference.
         if '${' in image:
             findings.append({
                 'service': name,
@@ -120,7 +120,7 @@ def normalize_compose_mapping_keys(obj, *, parent_key=None):
         out = {}
         for key, value in obj.items():
             if isinstance(key, bool):
-                # Prefer ON/OFF — the common Compose env-key spellings that become bools.
+                # Prefer ON/OFF - the common Compose env-key spellings that become bools.
                 new_key = 'ON' if key else 'OFF'
             elif parent_key == 'services' and isinstance(key, (int, float)):
                 new_key = key

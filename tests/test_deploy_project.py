@@ -254,7 +254,7 @@ class DeployProjectTests(unittest.TestCase):
         s._persist_status = Mock()
         with self.assertRaisesRegex(RuntimeError, 'docker timeout'):
             s.deploy_project()
-        # data switched successfully; frontend raised — roll back frontend then data
+        # data switched successfully; frontend raised - roll back frontend then data
         self.assertEqual(
             [call.args[0] for call in s._restore_service_good.call_args_list],
             [None, old_data],

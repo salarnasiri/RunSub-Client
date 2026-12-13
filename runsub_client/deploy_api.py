@@ -4,7 +4,7 @@ Binds 127.0.0.1 only. Requires a strong shared secret (fail-closed). POST
 reserves the project deploy lock before returning 202, or reports 409 busy.
 Pre-deploy argument errors are synchronous 4xx (including refusal of app runtime
 names web/db/nginx and non-owned services). Wraps Supervisor.deploy_project for
-owned side agents only — no Docker socket for workloads, no agent access to the
+owned side agents only - no Docker socket for workloads, no agent access to the
 secret or listen address.
 """
 from __future__ import annotations

@@ -9,7 +9,7 @@ from .compose_import import load_compose_gap
 from .compose_parity import gap_dict, load_parity
 
 SERVICE_ID = re.compile(r'^[a-z0-9][a-z0-9_.-]{0,62}$')
-BANNER = """# DRAFT — review before copying into your application repository.
+BANNER = """# DRAFT - review before copying into your application repository.
 # RunSub init --from-compose never writes into git or the install root without --out.
 # Images must be digest-pinned in services.json before production use.
 """
@@ -31,7 +31,7 @@ def draft_runsub_yaml(project_name: str, service_ids: list[str]) -> str:
         '  description: >',
         '    Draft from Docker Compose. Add agents and workflows after review.',
         '',
-        # Omit empty agents/workflows — flow `[]` is E_YAML_FLOW under the runsub profile.
+        # Omit empty agents/workflows - flow `[]` is E_YAML_FLOW under the runsub profile.
         'services:',
     ]
     for sid in service_ids:
@@ -55,7 +55,7 @@ def draft_services_json(project_id: str, gap: dict) -> dict:
             'name': sid,
             'image': image,
             'env': [],
-            'description': 'Draft from Compose — review mounts, health, and egress locally.',
+            'description': 'Draft from Compose - review mounts, health, and egress locally.',
         })
     return {
         'project_id': project_id,

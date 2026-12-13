@@ -1,4 +1,4 @@
-# Project config: `runsub.yaml` — agent guide (v1)
+# Project config: `runsub.yaml` - agent guide (v1)
 
 **Status:** public copy of the RunSub v1 `runsub.yaml` specification (long form). The normative short form is maintained with the RunSub product docs; if they ever disagree, the product contract wins and this file is fixed.
 **Audience:** coding agents (and humans) that author, validate, review, or migrate `runsub.yaml` + `runsub.d/` in an application repository.
@@ -100,7 +100,7 @@ Prompt content rules:
 | Concept | Yaml location | What it is in RunSub | What it is NOT |
 |---------|---------------|----------------------|----------------|
 | **Agent** | `agents[]` | A named, reusable unit of work of one allowlisted **kind**, plus its prompt. It runs as a short-lived, sandboxed container on the client host with no network, no cloud tokens, no Docker socket, and a read-only project mount when needed. | Not a long-running process, not a chat bot with tools, not a shell command, not something that can write to the repo or call external APIs. |
-| **Workflow** | `workflows[]` | An ordered list of 1–20 **steps**; each step names one agent. Steps run sequentially as one job. The client stores it as local workflow `repo/<id>`. | Not a DAG, no conditionals, no parameters, no per-step options. |
+| **Workflow** | `workflows[]` | An ordered list of 1-20 **steps**; each step names one agent. Steps run sequentially as one job. The client stores it as local workflow `repo/<id>`. | Not a DAG, no conditionals, no parameters, no per-step options. |
 | **Schedule** | `workflows[].schedule` | When a workflow is queued automatically: a five-field cron (with timezone, missed-run and overlap policy) or a fixed interval. At most one per workflow. | Not a top-level list. A workflow without a schedule is valid and only runs when triggered manually. |
 | **Service** | `services[]` | A **declaration** that a long-lived process with this id exists on the host. Used for UI labels, health/status grouping, and a cross-check against the host's `services.json`. | Not a definition. Declaring a service does not start it; removing it does not stop it. Images, commands, env, volumes, ports, healthchecks and resources are only in host `services.json`. |
 
@@ -127,7 +127,7 @@ To run the same agents at two cadences, declare **two workflows** with different
 
 ## 5. Full field schema (v1)
 
-Notation: "opt" = optional. Unknown keys inside any known map produce a `warning` finding and are ignored (forward compatible) — except forbidden execution/secret keys (§7, §8), which are errors anywhere.
+Notation: "opt" = optional. Unknown keys inside any known map produce a `warning` finding and are ignored (forward compatible) - except forbidden execution/secret keys (§7, §8), which are errors anywhere.
 
 ### 5.1 Top level
 
@@ -138,7 +138,7 @@ Notation: "opt" = optional. Unknown keys inside any known map produce a `warning
 | `agents` | list of maps | opt | ≤ 50 entries | `E_CAP` |
 | `workflows` | list of maps | opt | ≤ 20 entries | `E_CAP` |
 | `services` | list of maps | opt | ≤ 100 entries | `E_CAP` |
-| *anything else* | — | — | Ignored with a warning ("unknown top-level key ignored"). Do not rely on this; add no custom keys. | warning |
+| *anything else* | - | - | Ignored with a warning ("unknown top-level key ignored"). Do not rely on this; add no custom keys. | warning |
 
 An empty key (`agents:` with nothing under it) is treated as an empty list.
 
@@ -146,7 +146,7 @@ An empty key (`agents:` with nothing under it) is treated as an empty list.
 
 | Key | Type | Required | Rule | Error |
 |-----|------|----------|------|-------|
-| `name` | string | opt (recommended) | 1–120 characters. Display label, not identity. | `E_ID` |
+| `name` | string | opt (recommended) | 1-120 characters. Display label, not identity. | `E_ID` |
 | `slug` | string | opt | `^[a-z0-9][a-z0-9-]{0,62}$`. Label only, not identity; the loader adds a `note` saying so. | `E_ID` |
 | `description` | string | opt | Contract/client: ≤ 4000 chars. **Portable: ≤ 500 chars** (website limit). | `E_ID` |
 
@@ -166,7 +166,7 @@ Identity is the website's project UUID (set at git connect) and the installer's 
 | Key | Type | Required | Rule | Error |
 |-----|------|----------|------|-------|
 | `id` | string | **yes** | `^[a-zA-Z0-9_-]{1,60}$`; unique among workflows; must not start with `cloud/` or `repo/` (the regex already forbids `/`) | `E_ID`, `E_DUP_ID` |
-| `steps` | list | **yes** | 1–20 entries | `E_CAP` |
+| `steps` | list | **yes** | 1-20 entries | `E_CAP` |
 | `steps[].agent` | string | **yes** | Must equal an `agents[].id` in the same file. A step is `{agent: <id>}` and nothing else; extra step keys are ignored with a warning. | `E_REF` |
 | `schedule` | map | opt | §5.5 | `E_SCHEDULE` |
 
@@ -178,8 +178,8 @@ Exactly one of `cron` or `interval_seconds` (both or neither → `E_SCHEDULE`).
 
 | Key | Type | Default | Rule | Error |
 |-----|------|---------|------|-------|
-| `cron` | string | — | Five fields: minute (0–59) hour (0–23) day-of-month (1–31) month (1–12) day-of-week (0–7, 0 and 7 = Sunday). Each field: `*`, a number, `a-b`, a list `a,b`, and `/step`. Quote it. | `E_SCHEDULE` (see §11 note) |
-| `interval_seconds` | integer | — | 60 … 31536000. Plain digits only (`3_600` is a string → error). **Not portable yet:** the website loader requires `cron`. | `E_SCHEDULE` |
+| `cron` | string | - | Five fields: minute (0-59) hour (0-23) day-of-month (1-31) month (1-12) day-of-week (0-7, 0 and 7 = Sunday). Each field: `*`, a number, `a-b`, a list `a,b`, and `/step`. Quote it. | `E_SCHEDULE` (see §11 note) |
+| `interval_seconds` | integer | - | 60 … 31536000. Plain digits only (`3_600` is a string → error). **Not portable yet:** the website loader requires `cron`. | `E_SCHEDULE` |
 | `timezone` | string | `UTC` | IANA zone name (e.g. `Europe/London`) or `UTC`. Cron only. | `E_SCHEDULE` (see §11 note) |
 | `missed` | enum | `once` | `skip` \| `once` \| `catch-up`. Cron only. Never write `all`. | `E_SCHEDULE` |
 | `concurrency` | enum | `forbid` | `forbid` \| `allow`. Cron only. | `E_SCHEDULE` |
@@ -204,7 +204,7 @@ With `interval_seconds`, the cron-only keys are **silently ignored** by the clie
 | Key | Type | Required | Rule | Error |
 |-----|------|----------|------|-------|
 | `id` | string | **yes** | `^[a-z0-9][a-z0-9_.-]{0,62}$`; unique. MUST equal the `name` of the matching entry in host `services.json`. | `E_ID`, `E_DUP_ID` |
-| `role` | string | opt | Free-text UI hint, 1–64 chars (**portable: ≤ 60**). Suggested values: `http`, `queue`, `ingest`, `database`, `cache`, `scheduler`, `worker`. | `E_ID` |
+| `role` | string | opt | Free-text UI hint, 1-64 chars (**portable: ≤ 60**). Suggested values: `http`, `queue`, `ingest`, `database`, `cache`, `scheduler`, `worker`. | `E_ID` |
 | `description` | string | opt | ≤ 500 chars | `E_ID` |
 
 Nothing else. See §7.
@@ -216,7 +216,7 @@ Nothing else. See §7.
 | `runsub.yaml` size | 64 KiB (65536 bytes) | `E_CAP` (website: `E_YAML_SIZE`) |
 | Files under `runsub.d/` | 50 | `E_CAP` (website: `E_PROMPT_PATH`) |
 | Agents / workflows / services | 50 / 20 / 100 | `E_CAP` |
-| Steps per workflow | 1–20 | `E_CAP` |
+| Steps per workflow | 1-20 | `E_CAP` |
 | Prompt body | 2000 chars | `E_PROMPT_SIZE` |
 | Inline prompt hint | 10 lines | `note` finding |
 
@@ -276,7 +276,7 @@ services:
 
 The host's `services.json` (passed to the installer with `--services`) is the **only** place that defines how a service runs: image digest, command, env files and inline env, volumes and binds, networks, ports, healthchecks, resource caps, capabilities, `depends_on`. Yaml never changes what executes; a git push can only change names, prompts, and cadence.
 
-**MUST NOT** appear anywhere in `runsub.yaml` (any depth, any case — `Image` is rejected the same as `image`):
+**MUST NOT** appear anywhere in `runsub.yaml` (any depth, any case - `Image` is rejected the same as `image`):
 
 | Key | Error |
 |-----|-------|
@@ -415,7 +415,7 @@ The client **worker** reads `runsub.yaml` from the project checkout mounted read
 | **Yaml deleted** | All `repo/*` schedules disabled; status `absent`. |
 | **Invalid yaml** | The **last-good** applied rows keep running unchanged; status `manifest_invalid` with `errorCode`. Fix and push; the next fingerprint change re-applies. |
 | **Services** | Only cross-checked (§7). Supervision is unchanged. |
-| **Report** | Sync reads the applied status from SQLite and posts `POST /api/runner/manifest` with `{manifestSha, version, workflows, schedules, services, status, warnings[], errorCode?}` — hex, integers, enums, and ≤ 20 short warnings only. No prompt text, no paths. |
+| **Report** | Sync reads the applied status from SQLite and posts `POST /api/runner/manifest` with `{manifestSha, version, workflows, schedules, services, status, warnings[], errorCode?}` - hex, integers, enums, and ≤ 20 short warnings only. No prompt text, no paths. |
 | **Offline** | Works the same with `--standalone` or with the website unreachable. Losing git connect or revoking a token never stops local schedules. |
 
 Manual run of an unscheduled workflow on the host: `docker compose -f <install-dir>/compose.json run --rm worker run repo/<workflow-id>`.
@@ -448,7 +448,7 @@ An invalid cron expression (e.g. `0 25 * * *`, `MON`, `@daily`) or an unknown ti
 
 ## 12. Dual-fire warning
 
-Yaml schedules **execute** once the client applies them. If the same job already runs somewhere else — a cron inside an application container, a host crontab, a CI schedule, a queue scheduler, another RunSub workflow — enabling it in yaml makes it run **twice**.
+Yaml schedules **execute** once the client applies them. If the same job already runs somewhere else - a cron inside an application container, a host crontab, a CI schedule, a queue scheduler, another RunSub workflow - enabling it in yaml makes it run **twice**.
 
 Rules:
 
@@ -651,7 +651,7 @@ The client writes `repo/nightly-report` with its cron row **disabled**. Nothing 
 
 | From | To | Rule |
 |------|----|------|
-| Docker Compose `services:` | `services[]` ids | Copy each Compose service **name** as `id` (lowercase; must match `^[a-z0-9][a-z0-9_.-]{0,62}$`). Copy nothing else. Images, env, volumes, ports go to host `services.json` via the installer, not yaml. Offline drafts (PyYAML, never writes without `--out`/`--emit`): thin `runsub-client init --from-compose PATH [--out DIR] [--digests digests.json]`; full parity `runsub-client init --from-compose PATH --full [--out DIR] [--bind-map binds.json]` or `runsub-client compose-parity --compose PATH [--emit services.json] [--env-file …] [--digests …] [--bind-map binds.json]`. Gap reports never include env values; docker.sock services are blockers (not emitted). Bind sources outside the project root need `--bind-map` (host path → project-relative path) or become blockers — never emitted as escaping host paths. |
+| Docker Compose `services:` | `services[]` ids | Copy each Compose service **name** as `id` (lowercase; must match `^[a-z0-9][a-z0-9_.-]{0,62}$`). Copy nothing else. Images, env, volumes, ports go to host `services.json` via the installer, not yaml. Offline drafts (PyYAML, never writes without `--out`/`--emit`): thin `runsub-client init --from-compose PATH [--out DIR] [--digests digests.json]`; full parity `runsub-client init --from-compose PATH --full [--out DIR] [--bind-map binds.json]` or `runsub-client compose-parity --compose PATH [--emit services.json] [--env-file …] [--digests …] [--bind-map binds.json]`. Gap reports never include env values; docker.sock services are blockers (not emitted). Bind sources outside the project root need `--bind-map` (host path → project-relative path) or become blockers - never emitted as escaping host paths. |
 | In-container cron / host crontab | `workflows[]` + `schedule` | Only if the job is a RunSub agent kind. Otherwise leave it where it is. If declared, use `enabled: false` (§12). |
 | Client CLI `workflow` / `cron` | yaml workflows | Optional. CLI ids keep working; yaml ids live under `repo/*`. Avoid declaring the same job in both. |
 | Website plan editor (`cloud/*` ids) | yaml workflows | Yaml projects move to override-only plans (Y5b). Do not define the same job in both. |
@@ -709,17 +709,17 @@ Run from the target repository root. All MUST pass.
 8. **Portable profile (§16):** every schedule uses `cron`; prompt files are flat; descriptions ≤ 500; roles ≤ 60; no emoji in prompts near the cap.
 9. **Dual-fire:** for every enabled schedule, confirm the job does not already run elsewhere (search the repo for cron/scheduler definitions of the same work). If unsure, set `enabled: false`.
 10. **References:** every `steps[].agent` exists; every `prompt_file` exists; service ids equal host `services.json` names.
-11. **PR text:** state the `manifestSha`, counts (agents/workflows/schedules/services), which schedules are enabled, and confirm steps 1–9. Public repositories: no private project names in files, titles, bodies, or commit messages.
+11. **PR text:** state the `manifestSha`, counts (agents/workflows/schedules/services), which schedules are enabled, and confirm steps 1-9. Public repositories: no private project names in files, titles, bodies, or commit messages.
 
-### 15.1 YA offline lab (non-Subora, no enroll)
+### 15.1 Offline yaml lab (no enroll)
 
-Before Y7, acceptance needs a **non-Subora** fixture and proof that yaml schedules reach local SQLite under `repo/*`. On a developer machine (no Pi enroll, no cloud token):
+Before shipping schedule changes, prove that yaml schedules reach local SQLite under `repo/*` using this repository's fictional example only. On a developer machine (no client enroll, no cloud token):
 
 ```bash
-./scripts/ya-lab-acceptance.sh
+./scripts/yaml-lab-acceptance.sh
 ```
 
-That script runs Y1 conformance, `manifest check` on a copy of `runsub.example.yaml`, applies schedules into a temp SQLite DB, fires a `* * * * *` cron once via `State.tick`, and applies a Y5b **override** that disables the schedule. Full end-to-end (git connect → enrolled host → drift UI) still requires an owner-chosen enroll target (**RS-24**) and a connected fixture repository on `runsub.co.uk`; do not use Subora production for this gate.
+That script runs fixture conformance, `manifest check` on a copy of `runsub.example.yaml`, applies schedules into a temp SQLite DB, fires a `* * * * *` cron once via `State.tick`, and applies a plan **override** that disables the schedule. Full end-to-end (git connect, enrolled host, drift UI) still needs a dedicated test project and application repository; do not point lab gates at production traffic.
 
 ---
 
@@ -731,8 +731,8 @@ The contract is the source of truth, but today the client and website loaders di
 |------|-------------------|---------------|---------------|
 | Schedule type | `cron` or `interval_seconds` | `cron` required | Use `cron` only |
 | `project.description` | ≤ 4000 | ≤ 500, non-empty | ≤ 500, non-empty |
-| `project.name` / `slug` | name 1–120 | ≤ 500, non-empty | name 1–120 |
-| `services[].role` | 1–64 | 1–60 | ≤ 60 |
+| `project.name` / `slug` | name 1-120 | ≤ 500, non-empty | name 1-120 |
+| `services[].role` | 1-64 | 1-60 | ≤ 60 |
 | Prompt files | nested allowed | top-level listing only; filename regex | Flat `runsub.d/<alnum-start>.md` |
 | Secret keys | `token`, `secret*`, `password*` | wider list (§8) | Website list |
 | Secret values | not scanned | canaries | No secret-shaped strings anywhere |

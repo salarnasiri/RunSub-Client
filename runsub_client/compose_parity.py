@@ -9,7 +9,7 @@ path, adapted to the current `profiles.validate_service` schema:
   host paths such as SSH keys or Docker config into the install root; unmapped
   outside binds are blockers and are never emitted)
 - depends_on is translated (runtime enforces health waits)
-- environment values stay as Compose `${NAME}` refs — secret file values never
+- environment values stay as Compose `${NAME}` refs - secret file values never
   appear in the gap report or emitted config
 
 Not project discovery. Source of truth remains runsub.yaml. PyYAML is a dev-only
@@ -317,7 +317,7 @@ def _strip_one_ref(inner: str) -> tuple[str | None, bool, set[str]]:
 def strip_defaults_nested(value: str) -> tuple[str, bool, set[str]]:
     """Rewrite `${NAME:-…}` / `${NAME:+…}` (and `$${}` escapes) to names-only. Keep `:?`.
 
-    Returns (cleaned, changed, literal_payloads) — payloads are for scrub sets only.
+    Returns (cleaned, changed, literal_payloads) - payloads are for scrub sets only.
     """
     changed = False
     literals: set[str] = set()
@@ -462,7 +462,7 @@ def iter_compose_env_file_paths(compose, project_dir):
 def _leading_env_quote(text: str):
     """Return opening ``"`` / ``'`` if ``text`` starts with one; else None.
 
-    Important: do not use ``text[:1] in "\\"'"`` — the empty string is a substring
+    Important: do not use ``text[:1] in "\\"'"`` - the empty string is a substring
     of every string in Python, so ``TOKEN=`` / whitespace-only values would look
     quoted and then ``text[0]`` raises IndexError.
     """
@@ -508,7 +508,7 @@ def _decode_env_escapes(body: str, quote: str):
 
     Returns ``(decoded, extra_fragments)``. Extra fragments include prefixes before
     escaped quotes (so ``CANARY\\'suffix`` also registers ``CANARY`` for scrub) and
-    segments around decoded newlines. Unknown escapes (``\\q``) keep the backslash —
+    segments around decoded newlines. Unknown escapes (``\\q``) keep the backslash  - 
     Compose resolves ``'CANARY\\q\\'suffix'`` to ``CANARY\\q'suffix``.
     """
     out: list[str] = []
@@ -591,7 +591,7 @@ def _unquote_secret_value(raw: str):
                 decoded, extras = _decode_env_escapes(body, quote)
                 return decoded, (body if body != decoded else None), extras
             index += 1
-        # Unclosed on this fragment alone — still register a best-effort body.
+        # Unclosed on this fragment alone - still register a best-effort body.
         body = stripped[1:]
         decoded, extras = _decode_env_escapes(body, quote)
         return decoded, (body if body != decoded else None), extras
@@ -630,7 +630,7 @@ def _parse_secret_env_text_fail_closed(raw_text: str, path_label: str):
             index += 1
             continue
         if not separator:
-            # Bare KEY — Compose allows empty, but secret files must not silently pass.
+            # Bare KEY - Compose allows empty, but secret files must not silently pass.
             names.add(name)
             errors.append(
                 'secret env file %s has bare key %s without a value (line %d)'
@@ -985,7 +985,7 @@ def resolve_bind_source(source, project_dir):
     """Return (normalized, fully_resolved) following symlinks even when dangling.
 
     Unknown ``~user`` home expansion becomes ``ComposeImportError`` (CLI exit 2),
-    matching bind-map key/target handling — never an uncaught RuntimeError.
+    matching bind-map key/target handling - never an uncaught RuntimeError.
     """
     try:
         path = Path(source).expanduser()
@@ -1257,7 +1257,7 @@ def translate_volume(name, item, entry, ctx, report, expand):
                 % gap_repr(source, report.secret_values),
             )
             return
-        # P1: remapped project paths (and symlink hops) that name docker.sock must omit —
+        # P1: remapped project paths (and symlink hops) that name docker.sock must omit  - 
         # never emit a socket bind just because the Compose source itself was not sock-named.
         remapped_norm, remapped_full = resolve_bind_source(src, ctx['project_dir'])
         if (
@@ -1278,7 +1278,7 @@ def translate_volume(name, item, entry, ctx, report, expand):
             'readonly': readonly,
         })
         return
-    # YAML ``store: null`` is a declared empty volume map — distinct from absent keys.
+    # YAML ``store: null`` is a declared empty volume map - distinct from absent keys.
     if source not in ctx['volumes']:
         report.add(
             name,
@@ -1436,7 +1436,7 @@ def translate_service(name, spec, ctx, report):
     if 'read_only' in spec:
         raw_readonly = spec['read_only']
         if isinstance(raw_readonly, bool):
-            # Emit explicitly — runtime defaults missing read_only to True.
+            # Emit explicitly - runtime defaults missing read_only to True.
             entry['read_only'] = raw_readonly
         else:
             report.add(
@@ -1471,7 +1471,7 @@ def translate_service(name, spec, ctx, report):
             report.add(name, 'deviation', "restart 'always' becomes 'unless-stopped'")
             restart = 'unless-stopped'
         elif restart in profiles.RESTART:
-            # Expansion landed on a valid policy — keep it despite secret collision scrub.
+            # Expansion landed on a valid policy - keep it despite secret collision scrub.
             pass
     if restart not in profiles.RESTART:
         report.add(
@@ -1623,7 +1623,7 @@ def translate_service(name, spec, ctx, report):
                 continue
             if isinstance(net_opts, dict):
                 # Service-attachment options: Compose rejects network-definition bools
-                # (internal/external/…) here — those belong only on top-level networks.
+                # (internal/external/…) here - those belong only on top-level networks.
                 for opt_key, opt_val in net_opts.items():
                     if isinstance(opt_val, bool) or (
                         isinstance(opt_val, str) and opt_val.lower() in BOOLISH_SCALARS
@@ -1732,7 +1732,7 @@ def translate_service(name, spec, ctx, report):
             )
 
     # Unknown keys like labels already blocked above; if present as strings in future HANDLED
-    # set, they must also go through sanitize_compose_string — no field-by-field exceptions.
+    # set, they must also go through sanitize_compose_string - no field-by-field exceptions.
 
     if entry.pop('_socket', False):
         # Do not emit deploy-socket services (Phase 3).
@@ -1786,7 +1786,7 @@ def env_parity(files, ctx, report, example_files):
     for path in files:
         defined |= _env_names_safe(path, report)
     for name, uses in sorted(ctx['referenced'].items()):
-        # operator may be None (${NAME}) or '-' / '?' — never compare None with str in sort.
+        # operator may be None (${NAME}) or '-' / '?' - never compare None with str in sort.
         for service, operator in sorted(uses, key=lambda pair: (pair[0], pair[1] or '')):
             if name not in defined and name not in os.environ and operator is None:
                 report.add(service, 'blocker', '${%s} has no default and is not defined in the env files' % name)
@@ -1807,7 +1807,7 @@ def env_parity(files, ctx, report, example_files):
 
 
 def _collect_secret_material(secret_paths):
-    """Names + values from secret env files. Values are for redaction only — never for lookup."""
+    """Names + values from secret env files. Values are for redaction only - never for lookup."""
     names, values, errors = _collect_secret_material_fail_closed(secret_paths)
     if errors:
         raise ValueError(errors[0])
@@ -2102,7 +2102,7 @@ def run_parity(
                 'message': message,
             })
             blocker_count += 1
-    # Dependency graph (missing targets / cycles) — same checks as profiles.validate_services.
+    # Dependency graph (missing targets / cycles) - same checks as profiles.validate_services.
     for service_name, message in dependency_graph_errors(services):
         findings.append({
             'service': service_name,
