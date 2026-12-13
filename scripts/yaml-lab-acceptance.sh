@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
-# RS-78 / YA: offline lab acceptance for runsub.yaml schedules (non-Subora).
-# Safe to run on any dev host — no Docker, no cloud token, no git push.
+# Offline lab acceptance for runsub.yaml schedules (local fixture, no cloud).
+# Safe to run on any dev host - no Docker, no cloud token, no git push.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-LAB="${TMPDIR:-/tmp}/runsub-ya-lab-$$"
+LAB="${TMPDIR:-/tmp}/runsub-yaml-lab-$$"
 cleanup() { rm -rf "$LAB"; }
 trap cleanup EXIT
 
@@ -12,10 +12,10 @@ mkdir -p "$LAB"
 cp "$ROOT/runsub.example.yaml" "$LAB/runsub.yaml"
 cp -r "$ROOT/runsub.d" "$LAB/"
 
-echo "== Y1 conformance =="
+echo "== fixture conformance (Node) =="
 node "$ROOT/tests/fixtures/runsub-yaml/conformance.mjs"
 
-echo "== manifest check (example → runsub.yaml) =="
+echo "== manifest check (example -> runsub.yaml) =="
 PYTHONPATH="$ROOT" python3 -m runsub_client.daemon manifest check --repo "$LAB"
 
 echo "== apply + cron tick + override disable (SQLite lab) =="
@@ -86,4 +86,4 @@ echo "== profile hygiene (example yaml) =="
 grep -niE '^\s*-?\s*(image|command|entrypoint|env|environment|env_files?|volumes?|ports?|docker_socket|cap_add|token|secret[a-z_]*|password[a-z_]*)\s*:' \
   "$ROOT/runsub.example.yaml" && exit 1 || true
 
-echo "YA lab acceptance finished successfully."
+echo "Yaml lab acceptance finished successfully."

@@ -1,4 +1,4 @@
-# EXAMPLE PROMPT — fictional website project
+# EXAMPLE PROMPT - fictional website project
 
 This file is a **sample** long agent prompt for RunSub. It is referenced from
 `runsub.example.yaml` via `prompt_file: runsub.d/weekly-content.md`.
@@ -20,6 +20,6 @@ homepage hero angle, one supporting article idea, and one CTA tweak.
 
 ## Output shape
 
-1. **Hero** — one sentence angle  
-2. **Article** — title + three bullet points  
-3. **CTA** — one suggested button label and destination path (path only)
+1. **Hero** - one sentence angle  
+2. **Article** - title + three bullet points  
+3. **CTA** - one suggested button label and destination path (path only)

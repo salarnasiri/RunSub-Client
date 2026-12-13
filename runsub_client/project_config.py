@@ -373,7 +373,7 @@ def parse_project_config(data: dict, root) -> dict:
     agents = _normalize_agents(data.get('agents'), root, findings)
     workflows = _normalize_workflows(data.get('workflows'), {agent['id'] for agent in agents}, findings)
     services = _normalize_services(data.get('services'), findings)
-    # Normalized manifest used for hashing — stable field set, sorted later via canonical JSON.
+    # Normalized manifest used for hashing - stable field set, sorted later via canonical JSON.
     normalized = {
         'agents': agents,
         'findings': findings,

@@ -82,18 +82,18 @@ immutable local image ID with `--pull=never`.
 
 Application repos declare RunSub config at the **repository root**:
 
-- `runsub.yaml` — metadata, agents, workflows/schedules, services, short prompts
-- `runsub.d/` — optional longer prompt `.md` files referenced from yaml
+- `runsub.yaml` - metadata, agents, workflows/schedules, services, short prompts
+- `runsub.d/` - optional longer prompt `.md` files referenced from yaml
 
 This client repo includes **examples only** (not loaded by `install.sh`):
 
-- [`runsub.example.yaml`](runsub.example.yaml) — fictional site (`web` / `worker` / `crawler`)
-- [`runsub.d/`](runsub.d/) — sample long prompt(s)
-- [`docs/runsub-yaml.md`](docs/runsub-yaml.md) — full v1 specification and agent guide: schema, YAML profile, prompt rules, git-connect allowlist, apply behaviour, worked examples, validation checklist, error codes, and a machine-readable summary
+- [`runsub.example.yaml`](runsub.example.yaml) - fictional site (`web` / `worker` / `crawler`)
+- [`runsub.d/`](runsub.d/) - sample long prompt(s)
+- [`docs/runsub-yaml.md`](docs/runsub-yaml.md) - full v1 specification and agent guide: schema, YAML profile, prompt rules, git-connect allowlist, apply behaviour, worked examples, validation checklist, error codes, and a machine-readable summary
 
 Owners write those files in their app repo, connect git in RunSub, and separately connect a server/environment on the website. Secrets and host credentials never belong in yaml. Coding agents that write or review `runsub.yaml` should follow [`docs/runsub-yaml.md`](docs/runsub-yaml.md) and run its validation checklist before opening a PR.
 
-`runsub.yaml` is the source of truth after git connect — not Compose discovery. Services
+`runsub.yaml` is the source of truth after git connect - not Compose discovery. Services
 in yaml are **names/roles** only; image digests, mounts, and env values stay host-local
 (for example `services.json`). The client library loads and validates the contract shape
 via `runsub_client.project_config` (zero-dependency RunSub YAML profile) and refuses
@@ -107,7 +107,7 @@ Optional offline Compose helpers (PyYAML, not a runtime dependency): thin
 `compose_import` digest/gap notes, and full `compose-parity` /
 `init --from-compose --full` which translate volumes, ports, healthchecks, and
 env file paths into a `services.json` candidate. Gap reports list missing fields
-and env **names** only — never secret values — and never emit docker.sock /
+and env **names** only - never secret values - and never emit docker.sock /
 deploy-socket services (Phase 3). Bind sources outside the project root require an
 operator `--bind-map` JSON object (host path → path under the install root) for
 things like SSH key directories, Docker config files, or nested checkouts; unmapped
@@ -228,7 +228,7 @@ No project workload may mount a Docker socket, including deploy-profile services
 
 Project-scoped deploy pulls digest-pinned images and recreates **owned side
 agents only** (`owned: true` in `services.json`). Reserved app runtime names
-`web`, `db`, and `nginx` are always refused — labels and request `names` cannot
+`web`, `db`, and `nginx` are always refused - labels and request `names` cannot
 grant ownership. Deploy walks enabled owned services in `depends_on` order,
 health-gates each step, and rolls already-switched services back to
 `service_good` on failure. Status is
@@ -255,7 +255,7 @@ An optional HTTP listener wraps the same project deploy primitive for host/edge
 callers (for example a CI webhook on the instance). It binds **`127.0.0.1` only**,
 requires `RUNSUB_DEPLOY_API_SECRET` (fail-closed if unset or weak), and never
 mounts a Docker socket into workloads. **Do not** put the secret, listen port, or
-route into agent/job env or mounts — agents stay network-none and must not reach
+route into agent/job env or mounts - agents stay network-none and must not reach
 this API.
 
 | Method | Path | Result |
@@ -272,7 +272,7 @@ The API binds **process** `127.0.0.1` only. Host or edge callers on the instance
 must share that loopback namespace with the serve process. Do **not** publish
 `-p 127.0.0.1:9473:9473` into a bridge-network container: Docker forwards to the
 container eth0 address, not container loopback, so host `curl` never reaches the
-listener. Do **not** use `docker compose run --network …` — Compose v2 rejects
+listener. Do **not** use `docker compose run --network …` - Compose v2 rejects
 that flag. On Linux, set `network_mode: host` on a compose **service definition**
 (merge file) so process `127.0.0.1` is the host loopback.
 
@@ -285,17 +285,18 @@ install=/srv/runsub/your-project
 img=$(docker compose -f "$install/compose.json" config --format json \
   | python3 -c 'import json,sys; print(json.load(sys.stdin)["services"]["services"]["image"])')
 
-# Merge file Compose accepts (network_mode on the service — not `run --network`).
-# Engine published to host loopback only so host-network deploy-api can use DOCKER_HOST.
+# Merge file Compose accepts (network_mode on the service - not `run --network`).
+# Share the engine network namespace so deploy-api can set DOCKER_HOST=tcp://127.0.0.1:2375
+# without publishing the DinD API (2375) on the host. Publish only the HTTP deploy port on loopback.
 cat > "$install/compose.deploy-api.json" <<EOF
 {
   "services": {
     "engine": {
-      "ports": ["127.0.0.1:2375:2375"]
+      "ports": ["127.0.0.1:9473:9473"]
     },
     "deploy-api": {
       "image": "$img",
-      "network_mode": "host",
+      "network_mode": "service:engine",
       "command": ["deploy", "serve"],
       "environment": {
         "RUNSUB_DEPLOY_API_SECRET": "\${RUNSUB_DEPLOY_API_SECRET}",
@@ -355,7 +356,7 @@ You may set `RUNSUB_OBSERVE_DOCKER_HOST` on the **services** supervisor containe
 `wrap.docker_host` (same URI rules: `unix://`, `tcp://`, …). Keep the supervisor’s
 `DOCKER_HOST=tcp://engine:2375` so create/stop/deploy still target DinD only.
 
-Do **not** set `docker_socket: true` or `allow_docker_socket` on workloads — those remain
+Do **not** set `docker_socket: true` or `allow_docker_socket` on workloads - those remain
 hard failures. If the observe URI is a host socket, bind it into the services container
 at a non-default path (for example `/run/host-docker.sock:ro`) and point
 `RUNSUB_OBSERVE_DOCKER_HOST` / `wrap.docker_host` there. A Docker socket always grants

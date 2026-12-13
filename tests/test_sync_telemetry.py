@@ -29,7 +29,7 @@ class SyncTelemetryUnitTests(unittest.TestCase):
         cache = SyncTelemetry()
         body = {'status': 'idle', 'statusAt': None}
         self.assertTrue(cache.post(control, 'deploy', body))
-        # Same content, new dict — fingerprint match skips the network.
+        # Same content, new dict - fingerprint match skips the network.
         self.assertFalse(cache.post(control, 'deploy', dict(body)))
         self.assertEqual(control.post.call_count, 1)
         changed = {'status': 'busy', 'statusAt': '1970-01-01T00:00:01.000Z'}

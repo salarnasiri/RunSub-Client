@@ -1,6 +1,6 @@
 """Allowlisted deploy status enum telemetry for the control plane.
 
-Posts status (idle/busy/failed) + statusAt only — never detail, logs, paths,
+Posts status (idle/busy/failed) + statusAt only - never detail, logs, paths,
 or secrets. Reads local SQLite `deploy_state` written by project deploy.
 """
 from __future__ import annotations

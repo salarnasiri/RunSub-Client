@@ -23,7 +23,7 @@ jobs:
       - name: Run runsub.yaml conformance (Node)
         run: node tests/fixtures/runsub-yaml/conformance.mjs
 
-  # Optional PyYAML is a dev tool for compose_import / compose_parity only — not a runtime dep.
+  # Optional PyYAML is a dev tool for compose_import / compose_parity only - not a runtime dep.
   compose-parity:
     runs-on: ubuntu-latest
     steps:

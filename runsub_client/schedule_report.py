@@ -1,6 +1,6 @@
 """Allowlisted schedule enum telemetry for the control plane.
 
-Posts id / enabled / lastTickAt / nextTickAt only — no Admin history, paths,
+Posts id / enabled / lastTickAt / nextTickAt only - no Admin history, paths,
 expressions, or secrets. Prefers RunSub-local `repo/*` then `cloud/*` rows.
 When interval and cron rows share a public id (type transition keeps the old
 disabled row), prefer the enabled row; on a tie prefer cron over interval.
@@ -13,7 +13,7 @@ from .manifest_apply import REPO_PREFIX
 
 CLOUD_PREFIX = 'cloud/'
 SCHEDULE_REPORT_LIMIT = 32
-# Within one namespace: interval=0, cron=1 — cron wins equal enablement after type change.
+# Within one namespace: interval=0, cron=1 - cron wins equal enablement after type change.
 KIND_INTERVAL = 0
 KIND_CRON = 1
 

@@ -722,7 +722,7 @@ services:
             self.assertGreaterEqual(drafted['blockers'], 1)
 
     def test_read_only_false_and_healthcheck_disable_false_preserved(self):
-        """P2: real YAML booleans — read_only:false must emit False; disable:false keeps health."""
+        """P2: real YAML booleans - read_only:false must emit False; disable:false keeps health."""
         digest = 'b' * 64
         compose = """
 services:
@@ -2229,7 +2229,7 @@ services:
 """ % (digest, outside),
                 encoding='utf-8',
             )
-            # Destination is already docker.sock — omit before remap; also cover source-only case.
+            # Destination is already docker.sock - omit before remap; also cover source-only case.
             result = load_parity(root / 'compose.yml', bind_map_path=root / 'binds.json')
             self.assertEqual(result['config']['services'], [])
 

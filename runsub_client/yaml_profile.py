@@ -1,4 +1,4 @@
-"""RunSub YAML profile — zero-dependency strict subset (phases D1).
+"""RunSub YAML profile - zero-dependency strict subset (phases D1).
 
 Allowed: block maps/sequences, plain/quoted scalars, `|` / `>` blocks, comments,
 ints/bools/null. Rejected: anchors/aliases, tags, merge keys, multi-document,
